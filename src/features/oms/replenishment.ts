@@ -1,4 +1,4 @@
-﻿import type { Entity, ItemQuantity } from './types';
+import type { Entity, ItemQuantity } from './types';
 
 export type ReplenishmentSourceType = 'transfer' | 'purchase' | 'third_party_fulfillment' | 'own_warehouse' | 'third_party_warehouse' | 'supplier' | 'retailer';
 export type ReplenishmentDestinationType = 'oms_warehouse' | 'third_party_warehouse' | 'amazon_fba' | 'tiktok_fulfillment' | 'walmart_fc';
@@ -6,8 +6,9 @@ export type ReplenishmentReason = 'safety_stock' | 'forecast' | 'promotion' | 's
 export type ReplenishmentStatus = 'draft' | 'pending_approval' | 'approved' | 'inbound_planning' | 'executing' | 'partially_completed' | 'completed' | 'cancelled' | 'exception';
 export type InboundPlanStatus = 'draft' | 'pending_approval' | 'approved' | 'preparing' | 'awaiting_platform' | 'packing_options' | 'packing' | 'placement_options' | 'platform_confirmed' | 'transport_preparing' | 'ready_for_execution' | 'executing' | 'receiving' | 'partially_received' | 'completed' | 'cancelled' | 'exception';
 export type InboundPlatformStage = 'not_started' | 'request_submitted' | 'request_confirmed' | 'packing_options_ready' | 'packing_confirmed' | 'packing_submitted' | 'placement_options_ready' | 'placement_confirmed' | 'transport_options_ready' | 'transport_confirmed' | 'labels_ready' | 'failed';
-export type InboundReason = 'purchase_receipt' | 'transfer' | 'platform_stocking' | 'return' | 'warehouse_relocation' | 'manual';
-export const inboundReasonLabels: Record<InboundReason, string> = { purchase_receipt: '采购到货', transfer: '库存调拨', platform_stocking: '平台备货', return: '退货入库', warehouse_relocation: '仓库换仓', manual: '其他入库' };
+export type InboundReason = 'purchase_receipt' | 'transfer' | 'platform_stocking' | 'return' | 'warehouse_relocation' | 'regular_receipt' | 'manual';
+export const inboundReasonLabels: Record<InboundReason, string> = { purchase_receipt: '采购入库', transfer: '调拨入库', platform_stocking: '平台备货', return: '退货入库', warehouse_relocation: '调拨入库', regular_receipt: '普通入库', manual: '普通入库' };
+export const inboundPlanTypes = ['regular_receipt', 'transfer', 'purchase_receipt', 'return'] as const;
 export type ExecutionStatus = 'draft' | 'planned' | 'released' | 'in_progress' | 'shipped' | 'receiving' | 'completed' | 'cancelled' | 'exception';
 export type PluginTaskOperation = 'create_platform_inbound' | 'sync_platform_plan' | 'get_allocation' | 'get_labels' | 'request_appointment' | 'sync_receiving';
 
@@ -19,7 +20,7 @@ export const pluginStatusLabels: Record<PluginStatus, string> = {
 
 /** 来源单据引用 */
 export type SourceDoc = {
-  type: 'purchase_order' | 'transfer_order' | 'replenishment' | 'return' | 'manual';
+  type: 'purchase_order' | 'transfer_order' | 'replenishment' | 'return' | 'manual' | 'inbound_order';
   number: string;
   id?: string;
 };
@@ -96,6 +97,7 @@ export type FbaShipmentSlot = {
   externalShipmentId: string;
   destinationCode: string;
   destinationName?: string;
+  actualDestAddress?: PlatformAllocation['actualDestAddress'];
   lines: QuantityAllocation[];
 };
 
@@ -132,6 +134,7 @@ export type PrepInstruction = {
 
 export type ReplenishmentLine = {
   id: string;
+  source?: { type: SourceDoc['type']; documentId: string; lineId: string };
   sku: string;
   omsVariantId: string;
   /** 旧字段兼容；新入库计划使用收发货仓 SKU 和平台商品编码。 */
@@ -203,8 +206,8 @@ export type ReplenishmentPlan = Entity & {
   note?: string;
 };
 
-export type TransferOrder = Entity & { number: string; replenishmentPlanId: string; sourceWarehouseId: string; destinationWarehouseId: string; lines: ReplenishmentLine[]; status: ExecutionStatus; reservedAt?: string };
-export type PurchaseOrder = Entity & { number: string; replenishmentPlanId: string; supplierId: string; destinationWarehouseId?: string; lines: ReplenishmentLine[]; status: ExecutionStatus; confirmedAt?: string };
+export type TransferOrder = Entity & { number: string; replenishmentPlanId: string; sourceWarehouseId: string; destinationWarehouseId: string; lines: ReplenishmentLine[]; status: ExecutionStatus; reservedAt?: string; outboundOrderId?: string; plannedShipDate?: string; plannedArrivalDate?: string };
+export type PurchaseOrder = Entity & { number: string; replenishmentPlanId: string; supplierId: string; destinationWarehouseId?: string; lines: ReplenishmentLine[]; status: ExecutionStatus; confirmedAt?: string; plannedShipDate?: string; plannedArrivalDate?: string };
 
 export type PlatformReference = { provider: ReplenishmentDestinationType; externalPlanId?: string; externalStatus?: string; syncedAt?: string; payload?: unknown };
 export type PlatformAllocation = Entity & {
@@ -227,17 +230,24 @@ export type PlatformAllocation = Entity & {
   receiving?: ShipmentReceiving;
 };
 
+export type InboundPlanOrigin = 'standalone' | 'linked';
+
 export type InboundPlan = Entity & {
+  origin?: InboundPlanOrigin;
   number: string;
   /** 可独立创建；旧 Demo 数据仍保留补货计划关联以兼容历史记录。 */
   replenishmentPlanId?: string;
   /** 来源单据（采购单、调拨单等）*/
   sourceDoc?: SourceDoc;
+  sourceDocuments?: SourceDoc[];
+  sourceReference?: string;
+  note?: string;
   sourcePartyId?: string;
   sourceAddressId?: string;
   sourceAddress?: { name: string; phone?: string; address1: string; city: string; province?: string; zip?: string; country: string };
   destinationAddress?: { name: string; address1: string; city: string; province?: string; zip?: string; country: string; pendingExternalConfirmation?: boolean };
   sourceWarehouseId?: string;
+  sourceWarehouseIds?: string[];
   sourceLabel?: string;
   sourceDispatchStatus?: 'not_ready' | 'ready' | 'released' | 'shipped' | 'exception';
   sourceDispatchReference?: string;
@@ -294,9 +304,10 @@ export type InboundPlan = Entity & {
 };
 
 export type OutboundPlan = Entity & { number: string; inboundPlanId: string; sourceType: ReplenishmentSourceType; sourceWarehouseId?: string; lines: QuantityAllocation[]; status: ExecutionStatus; outboundOrderIds: string[] };
-export type InboundOrder = Entity & { number: string; inboundPlanId: string; allocationId?: string; destinationCode?: string; lines: QuantityAllocation[]; status: ExecutionStatus; expectedQuantity: number; receivedQuantity: number; damagedQuantity: number; shortQuantity: number };
+export type InboundOrder = Entity & { number: string; inboundPlanId?: string; purchaseOrderId?: string; inboundReason?: InboundReason; plannedShipDate?: string; plannedArrivalDate?: string; standaloneLines?: ReplenishmentLine[]; allocationId?: string; destinationCode?: string; lines: QuantityAllocation[]; status: ExecutionStatus; expectedQuantity: number; receivedQuantity: number; damagedQuantity: number; shortQuantity: number };
 export type OutboundLabel = { id: string; kind: 'platform_box' | 'platform_item' | 'oms_carton' | 'packing_list'; provider?: ReplenishmentDestinationType; fileName: string; downloadUrl?: string; status: 'not_requested' | 'queued' | 'ready' | 'failed'; requestedAt?: string; readyAt?: string; };
-export type OutboundOrder = Entity & { number: string; outboundPlanId: string; inboundOrderId?: string; sourceWarehouseId: string; destinationCode?: string; lines: QuantityAllocation[]; status: ExecutionStatus; packageIds: string[]; labels?: OutboundLabel[]; carrier?: string; trackingNumber?: string; dispatchedAt?: string };
+export type OutboundDispatchBatch = { id: string; externalShipmentId?: string; destinationCode?: string; address?: InboundPlan['destinationAddress']; inboundOrderId?: string; inboundPlanId?: string; allocationId?: string; receiptLines?: QuantityAllocation[]; lines: QuantityAllocation[]; shippedAt?: string };
+export type OutboundOrder = Entity & { number: string; outboundPlanId: string; inboundOrderId?: string; sourceWarehouseId: string; destinationCode?: string; destinationAddress?: InboundPlan['destinationAddress']; dispatchBatches?: OutboundDispatchBatch[]; lines: QuantityAllocation[]; status: ExecutionStatus; packageIds: string[]; labels?: OutboundLabel[]; carrier?: string; trackingNumber?: string; dispatchedAt?: string };
 
 export type ReplenishmentPluginTask = Entity & { operation: PluginTaskOperation; inboundPlanId: string; provider: ReplenishmentDestinationType; status: 'queued' | 'running' | 'succeeded' | 'failed'; idempotencyKey: string; requestedAt: string; completedAt?: string; request?: unknown; response?: unknown; error?: string };
 

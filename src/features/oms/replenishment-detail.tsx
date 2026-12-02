@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
@@ -262,6 +262,11 @@ function ProductDetailsSection({ plan, snapshot }: { plan: InboundPlan; snapshot
   const inboundOrds = (snapshot.inboundOrders ?? []).filter(o => plan.inboundOrderIds.includes(o.id));
   const isFba = plan.destinationType === 'amazon_fba';
 
+  const isWfs = plan.destinationType === 'walmart_fc';
+  const sourceDocs = plan.sourceDocuments?.length ? plan.sourceDocuments : plan.sourceDoc ? [plan.sourceDoc] : [];
+
+  const outPlanIds = new Set(plan.outboundPlanIds);
+  const relatedOutboundIds = new Set((snapshot.outboundPlans ?? []).filter(order => outPlanIds.has(order.id)).flatMap(order => order.outboundOrderIds));
   const receivedByLine: Record<string, number> = {};
   const damagedByLine: Record<string, number> = {};
   inboundOrds.forEach(order => {
@@ -274,7 +279,7 @@ function ProductDetailsSection({ plan, snapshot }: { plan: InboundPlan; snapshot
   });
 
   return (
-    <Section title={plan.lines.length + ' 个 SKU · ' + itemTotal(plan.lines) + ' 件 — 商品明细'}>
+    <Section title={new Set(plan.lines.map(line => line.sku)).size + ' 个 SKU · ' + plan.lines.length + ' 行 · ' + itemTotal(plan.lines) + ' 件 — 商品明细'}>
       <div className="overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
         <table className="w-full text-left text-[12px]" style={{ minWidth: 900 }}>
           <thead className="bg-[var(--surface-subtle)] text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--muted-foreground)]">
@@ -283,21 +288,40 @@ function ProductDetailsSection({ plan, snapshot }: { plan: InboundPlan; snapshot
               <th className="px-4 py-2.5">{isFba ? 'MSKU / FNSKU' : '平台SKU'}</th>
               <th className="px-4 py-2.5">发货仓库SKU</th>
               <th className="px-4 py-2.5 text-right">计划数量</th>
+              <th className="px-4 py-2.5">执行单据</th>
               <th className="px-4 py-2.5 text-right">箱数</th>
               {allocs.length > 0 && <th className="px-4 py-2.5 text-right">分配件数</th>}
               {inboundOrds.length > 0 && <th className="px-4 py-2.5 text-right">已收</th>}
               {inboundOrds.length > 0 && <th className="px-4 py-2.5 text-right">损坏</th>}
               {isFba && <th className="px-4 py-2.5">预处理/贴标</th>}
+              {isWfs && <th className="px-4 py-2.5">GTIN / 行预计到仓</th>}
               <th className="px-4 py-2.5">批次 / 有效期</th>
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-subtle)]">
             {plan.lines.map(line => {
+              const source = line.source;
+              const transfer = source?.type === 'transfer_order'
+                ? snapshot.transferOrders?.find(order => order.id === source.documentId) : undefined;
+              const outboundOrders = (snapshot.outboundOrdersV2 ?? []).filter(order =>
+                order.id === transfer?.outboundOrderId ||
+                (source?.type === 'inbound_order' && (order.inboundOrderId === source.documentId ||
+                  order.dispatchBatches?.some(batch => batch.inboundOrderId === source.documentId))) ||
+                order.dispatchBatches?.some(batch => batch.inboundPlanId === plan.id && batch.receiptLines?.some(item => item.lineId === line.id)) ||
+                (relatedOutboundIds.has(order.id) && order.lines.some(item => item.lineId === line.id)));
+              const inboundOrders = (snapshot.inboundOrders ?? []).filter(order =>
+                source?.type === 'inbound_order' && source.documentId === order.id ||
+                plan.inboundOrderIds.includes(order.id) && order.lines.some(item => item.lineId === line.id));
+              const warehouseId = transfer?.sourceWarehouseId ?? plan.sourceWarehouseId;
               const allocQty = allocs.reduce((s, a) => s + (a.lines.find(l => l.lineId === line.id)?.quantity ?? 0), 0);
               return (
                 <tr key={line.id} className="hover:bg-[var(--surface-subtle)] transition-colors">
                   <td className="px-4 py-3">
                     <div className="font-medium">{line.sku}</div>
+                    {line.source && <div className="text-[10px] text-[var(--muted)]">
+                      {[sourceDocs.find(doc => doc.id === line.source?.documentId)?.number ?? line.source.documentId,
+                        warehouseId && warehouseLabel(warehouseId)].filter(Boolean).join(' · ')}
+                    </div>}
                     {line.asin && <div className="text-[10px] text-[var(--muted)]">ASIN: {line.asin}</div>}
                   </td>
                   <td className="px-4 py-3">
@@ -308,6 +332,17 @@ function ProductDetailsSection({ plan, snapshot }: { plan: InboundPlan; snapshot
                   <td className="px-4 py-3 text-right tabular-nums">
                     <span className="font-semibold">{line.quantity}</span>
                     <span className="ml-1 text-[var(--muted)]">{line.unit ?? '件'}</span>
+                  </td>
+                  <td className="px-4 py-3 text-[11px]">
+                    <div>出库 · {outboundOrders.length ? outboundOrders.map(order => order.number).join('、') : warehouseId ? '待生成' : '—'}</div>
+                    <div className="mt-1 flex flex-wrap gap-1">
+                      <span>入库 ·</span>
+                      {inboundOrders.length ? inboundOrders.map(order => (
+                        <Link key={order.id} className="text-[var(--primary)] hover:underline" href={'/dashboard/inbound-orders/' + encodeURIComponent(order.id)}>
+                          {order.number}
+                        </Link>
+                      )) : '待生成'}
+                    </div>
                   </td>
                   <td className="px-4 py-3 text-right tabular-nums text-[var(--muted)]">{line.cartonQuantity ? line.cartonQuantity : '—'}</td>
                   {allocs.length > 0 && (
@@ -337,6 +372,7 @@ function ProductDetailsSection({ plan, snapshot }: { plan: InboundPlan; snapshot
                       </div>
                     </td>
                   )}
+                  {isWfs && <td className="px-4 py-3"><div>{line.gtin ?? '—'}</div><div className="text-[var(--muted)]">{line.estimatedArrivalDate ?? '—'}</div></td>}
                   <td className="px-4 py-3 text-[var(--muted)]">
                     {line.lotNo && <div>{line.lotNo}</div>}
                     {line.expiryDate && <div>{line.expiryDate}</div>}
@@ -985,7 +1021,7 @@ function FbaPlatformCard({ plan, snapshot, run, busy }: {
                                     );
                                   })}
                                   {!isShipped && (
-                                    <button onClick={() => setDispatchDialogOoId(oo.id)}
+                                    <button disabled={!!oo.dispatchBatches?.length} onClick={() => setDispatchDialogOoId(oo.id)}
                                       className="h-6 rounded-md bg-[var(--primary)] px-2.5 text-[11px] font-semibold text-white hover:opacity-90">
                                       标记发运
                                     </button>
@@ -1213,13 +1249,13 @@ function FbaPlatformCard({ plan, snapshot, run, busy }: {
               获取标签
             </button>
           </div>
-        ) : !plan.inboundOrderIds.length ? (
+        ) : !plan.inboundOrderIds.length && !plan.outboundPlanIds.length ? (
           /* 步骤6：标签就绪，生成执行单据 */
           <div className="flex flex-wrap items-center gap-4 border-b border-[var(--border-subtle)] bg-emerald-50/40 px-5 py-4">
             <div className="flex-1 min-w-0">
-              <p className="text-[13px] font-semibold text-emerald-900">标签已就绪 · 下一步：生成入库单 &amp; 出库单</p>
+              <p className="text-[13px] font-semibold text-emerald-900">标签已就绪 · 下一步：处理执行单据</p>
               <p className="mt-0.5 text-[12px] text-emerald-700">
-                系统将为每票货件创建出库单（发货仓 → Amazon FC）和对应入库单。出库单上可查看并下载标签，确认无误后标记发运。
+                系统按货件回写、复用或生成执行单据。核对货件资料后继续发运。
               </p>
             </div>
             <button
@@ -1227,7 +1263,7 @@ function FbaPlatformCard({ plan, snapshot, run, busy }: {
               onClick={() => run({ type: 'inbound_generate_execution', inboundPlanId: plan.id }, '入库单已生成')}
               className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[var(--primary)] px-4 text-[13px] font-semibold text-white hover:opacity-90 disabled:opacity-40"
             >
-              生成入库单 &amp; 出库单
+              处理执行单据
             </button>
           </div>
         ) : null
@@ -1258,6 +1294,10 @@ const pluginStatusCls: Record<string, string> = {
   unknown: 'bg-slate-50 text-slate-500 ring-slate-200',
 };
 
+function formatInboundAddress(address?: { address1: string; city?: string; province?: string; state?: string; zip?: string; country?: string }) {
+  return address?.address1 ? [address.address1, address.city, address.province ?? address.state, address.zip, address.country].filter(Boolean).join(', ') : '—';
+}
+
 function InboundDetail({ plan, snapshot, execute }: {
   plan: InboundPlan;
   snapshot: OmsSnapshot;
@@ -1265,6 +1305,7 @@ function InboundDetail({ plan, snapshot, execute }: {
 }) {
   const { toasts, toast, dismiss } = useToast();
   const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
+  const [linkedDispatch, setLinkedDispatch] = useState<{ orderId: string; number: string; batchId: string } | null>(null);
   const [cancelOpen, setCancelOpen] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -1279,6 +1320,7 @@ function InboundDetail({ plan, snapshot, execute }: {
   const inboundOrders = (snapshot.inboundOrders ?? []).filter(o => plan.inboundOrderIds.includes(o.id));
   const repPlan = snapshot.replenishmentPlans?.find(p => p.id === plan.replenishmentPlanId);
   const allocations = (snapshot.platformAllocations ?? []).filter(a => plan.allocationIds.includes(a.id));
+  const sourceDocuments = plan.sourceDocuments?.length ? plan.sourceDocuments : plan.sourceDoc ? [plan.sourceDoc] : [];
   const destLabel = ({ oms_warehouse: 'OMS 仓库', third_party_warehouse: '三方仓', amazon_fba: 'Amazon FBA', tiktok_fulfillment: 'TikTok FBT', walmart_fc: 'Walmart WFS' } as Record<string, string>)[plan.destinationType] ?? plan.destinationType;
 
   // ── 操作按钮可见性 ─────────────────────────────────────────────────────────
@@ -1327,6 +1369,14 @@ function InboundDetail({ plan, snapshot, execute }: {
               onClick={() => setConfirmAction({ title: '提交审批', description: `将入库计划 ${plan.number} 提交审批。`, confirmLabel: '提交', onConfirm: () => run({ type: 'inbound_submit', inboundPlanId: plan.id }, '已提交审批') })}>提交审批</ActionButton>}
             {canApprove && <ActionButton variant="primary" loading={busy}
               onClick={() => setConfirmAction({ title: '审批通过', description: `批准入库计划 ${plan.number}？`, confirmLabel: '批准', onConfirm: () => run({ type: 'inbound_approve', inboundPlanId: plan.id }, '已审批通过') })}>审批通过</ActionButton>}
+            <Link
+              className="inline-flex items-center rounded-lg border border-[var(--border)] px-3 text-sm hover:bg-[var(--surface-subtle)]"
+              href={'/dashboard/appointments/new?' + new URLSearchParams({
+                document: plan.number,
+                site: plan.site ?? '',
+                scenario: ({ amazon_fba: '亚马逊 FBA', tiktok_fulfillment: 'TikTok FBT', walmart_fc: '沃尔玛 WFS' } as Record<string, string>)[plan.destinationType] ?? '自营仓',
+              }).toString()}
+            >预约送货</Link>
             {canApply && <ActionButton variant="primary" loading={busy} onClick={handleApply}>
               {isFba ? '申请 FBA 入仓' : '申请入库计划'}
             </ActionButton>}
@@ -1339,23 +1389,48 @@ function InboundDetail({ plan, snapshot, execute }: {
             {canQueryPlatform && <ActionButton loading={busy}
               onClick={() => run({ type: 'inbound_advance_platform', inboundPlanId: plan.id, stage: 'request_result' }, '已同步申请结果')}>查询申请结果</ActionButton>}
             {canGenerate && <ActionButton variant="primary" loading={busy}
-              onClick={() => run({ type: 'inbound_generate_execution', inboundPlanId: plan.id }, '入库单已生成')}>生成入库单</ActionButton>}
+              onClick={() => run({ type: 'inbound_generate_execution', inboundPlanId: plan.id }, plan.lines.some(line => line.source?.type === 'inbound_order') ? '原入库单已关联' : '执行单据已处理')}>
+                {plan.lines.some(line => line.source?.type === 'inbound_order') ? '关联原入库单' : '生成入库单'}
+              </ActionButton>}
             {canCancel && <ActionButton variant="danger" loading={busy} onClick={() => setCancelOpen(true)}>取消</ActionButton>}
           </div>
         </div>
         <div className="mt-5"><StepProgress plan={plan} /></div>
       </header>
 
+      {sourceDocuments.length ? <Section title="来源单据">
+        <div className="flex flex-wrap gap-3 text-sm">{sourceDocuments.map(doc =>
+          <span key={doc.id ?? doc.number}>{doc.type === 'return' && doc.id ?
+            <Link className="underline" href={'/dashboard/returns/' + encodeURIComponent(doc.id)}>{doc.number}</Link> : doc.number}</span>)}</div>
+      </Section> : null}
+      {snapshot.outboundOrdersV2?.some(order => order.dispatchBatches?.some(batch => batch.inboundPlanId === plan.id)) && <Section title="原出库单发运批次">
+        <div className="space-y-2">
+          {snapshot.outboundOrdersV2.flatMap(order => (order.dispatchBatches ?? []).filter(batch => batch.inboundPlanId === plan.id).map(batch =>
+            <div key={order.id + batch.id} className="flex flex-wrap items-center justify-between gap-2 text-sm">
+              <span>{order.number} · {warehouseLabel(order.sourceWarehouseId)} · {batch.externalShipmentId ?? batch.destinationCode} · {batch.address?.address1} · {batch.lines.reduce((total, line) => total + line.quantity, 0)} 件{batch.shippedAt ? ' · 已发运' : ''}</span>
+              {!batch.shippedAt && !isFba && <ActionButton onClick={() => setLinkedDispatch({ orderId: order.id, number: order.number, batchId: batch.id })}>登记本批发运</ActionButton>}
+            </div>))}
+        </div>
+      </Section>}
+      <DispatchDialog open={!!linkedDispatch} orderNumber={linkedDispatch?.number ?? ''} onClose={() => setLinkedDispatch(null)}
+        onConfirm={async (carrier, trackingNumber) => {
+          if (!linkedDispatch) return;
+          await run({ type: 'outbound_mark_dispatched', outboundOrderId: linkedDispatch.orderId, batchId: linkedDispatch.batchId, carrier, trackingNumber }, '本批已发运');
+          setLinkedDispatch(null);
+        }} />
+
       {/* ── 计划信息 ── */}
       <Section title="计划信息">
         <dl className="grid grid-cols-2 gap-x-6 gap-y-3 text-[13px] sm:grid-cols-3 lg:grid-cols-4">
           {([
-            ['入库原因', plan.inboundReason ? inboundReasonLabels[plan.inboundReason] : '—'],
-            ['发货来源', plan.sourceLabel ?? sourceLabels[plan.sourceType]],
-            ['收货目标', `${destLabel}${plan.site ? ' · ' + plan.site : ''}`],
-            ['发货仓库', warehouseLabel(plan.sourceWarehouseId)],
-            ['收货仓库', warehouseLabel(plan.destinationWarehouseId)],
-            ['计划发货', plan.plannedShipDate ?? '—'],
+            ['入库类型', plan.inboundReason ? inboundReasonLabels[plan.inboundReason] : '—'],
+            ['计划来源', plan.origin === 'linked' || sourceDocuments.length || repPlan ? '关联已有单据' : '无来源单据'],
+            ['外部参考号', plan.sourceReference ?? '—'],
+            ['发货方', plan.sourceLabel ?? sourceLabels[plan.sourceType]],
+            ['收货目标', plan.destinationAddress?.name ?? (plan.destinationWarehouseId ? warehouseLabel(plan.destinationWarehouseId) : [destLabel, plan.site].filter(Boolean).join(' · '))],
+            ['计划发货日期', plan.plannedShipDate ?? '—'],
+            ['预计到仓日期', plan.plannedArrivalDate ?? '—'],
+            ...(plan.destinationType === 'amazon_fba' ? [['FBA 分仓方式', plan.shipmentMode === 'placement_first' ? '先分仓再装箱' : plan.shipmentMode === 'box_first' ? '先装箱再分仓' : '—']] : []),
             ['商品件数', String(itemTotal(plan.lines))],
             ['行数', String(plan.lines.length)],
             ['创建时间', plan.createdAt.slice(0, 16).replace('T', ' ')],
@@ -1363,6 +1438,31 @@ function InboundDetail({ plan, snapshot, execute }: {
             <div key={label}><dt className="text-[var(--muted)]">{label}</dt><dd className="mt-0.5 font-medium">{value}</dd></div>
           ))}
         </dl>
+        <dl className="mt-4 grid gap-3 border-t border-[var(--border-subtle)] pt-4 text-[13px] sm:grid-cols-2">
+          <div>
+            <dt className="text-[var(--muted)]">发货地址</dt>
+            <dd className="mt-0.5">{plan.sourceWarehouseIds?.length ? <ul className="space-y-1">{plan.sourceWarehouseIds.map(id => {
+              const warehouse = warehouses.find(item => item.id === id);
+              return <li key={id}>{warehouseLabel(id)} · {warehouse?.address ?? '—'}</li>;
+            })}</ul> : formatInboundAddress(plan.sourceAddress)}{plan.sourceAddress?.phone ? ' · ' + plan.sourceAddress.phone : ''}</dd>
+          </div>
+          <div>
+            <dt className="text-[var(--muted)]">收货地址</dt>
+            <dd className="mt-0.5">{plan.destinationAddress?.pendingExternalConfirmation ? (allocations.some(item => item.status === 'confirmed') ? '见下方平台货件' : '待平台确认') : formatInboundAddress(plan.destinationAddress)}</dd>
+          </div>
+          {plan.returnAddress && <div><dt className="text-[var(--muted)]">WFS 退货地址</dt><dd className="mt-0.5">{formatInboundAddress(plan.returnAddress)}</dd></div>}
+          {plan.note && <div className="sm:col-span-2"><dt className="text-[var(--muted)]">备注</dt><dd className="mt-0.5 whitespace-pre-wrap break-words">{plan.note}</dd></div>}
+        </dl>
+        {allocations.some(item => item.status === 'confirmed') && (
+          <div className="mt-4 border-t border-[var(--border-subtle)] pt-4">
+            <h3 className="text-[13px] font-medium">平台货件收货地址</h3>
+            <ul className="mt-2 space-y-1 text-[13px]">
+              {allocations.filter(item => item.status === 'confirmed').map(item => <li key={item.id}>
+                {item.externalShipmentId ?? item.destinationCode} · {item.destinationName ?? item.destinationCode} · {formatInboundAddress(item.actualDestAddress)}
+              </li>)}
+            </ul>
+          </div>
+        )}
         {repPlan && (
           <div className="mt-4 flex items-center gap-2 text-[13px]">
             <span className="text-[var(--muted)]">来源补货计划：</span>
@@ -1424,6 +1524,7 @@ function DispatchSection({ plan, snapshot, run, busy }: {
   busy: boolean;
 }) {
   const [directOpen, setDirectOpen] = useState(false);
+  const [dispatchOrderId, setDispatchOrderId] = useState<string | null>(null);
   const isDirect = ['supplier', 'retailer'].includes(plan.sourceType);
   const outboundPlans = (snapshot.outboundPlans ?? []).filter(op => op.inboundPlanId === plan.id);
   const outboundOrders = (snapshot.outboundOrdersV2 ?? []).filter(o =>
@@ -1462,6 +1563,16 @@ function DispatchSection({ plan, snapshot, run, busy }: {
           setDirectOpen(false);
         }}
       />
+      <DispatchDialog
+        open={!!dispatchOrderId}
+        onClose={() => setDispatchOrderId(null)}
+        orderNumber={outboundOrders.find(o => o.id === dispatchOrderId)?.number ?? ''}
+        onConfirm={async (carrier, trackingNumber) => {
+          if (!dispatchOrderId) return;
+          await run({ type: 'outbound_mark_dispatched', outboundOrderId: dispatchOrderId, carrier, trackingNumber }, '出库单已标记发运');
+          setDispatchOrderId(null);
+        }}
+      />
       <Section title="发货发运"
         action={isDirect ? (
           <div className="flex gap-2">
@@ -1491,19 +1602,36 @@ function DispatchSection({ plan, snapshot, run, busy }: {
           <div className="overflow-x-auto">
             <table className="min-w-full text-[13px]">
               <thead className="border-b border-[var(--border)] text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--muted-foreground)]">
-                <tr>{['出库单号', '状态', '来源仓', '目标仓'].map(h => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr>
+                <tr>{['出库单号', '状态', '来源仓', '目标仓', '操作'].map(h => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
-                {outboundOrders.map(order => (
-                  <tr key={order.id}>
-                    <td className="px-3 py-2.5 font-medium font-mono text-[12px]">{order.number}</td>
-                    <td className="px-3 py-2.5">
-                      <Badge cls={execOutboundCls[order.status] ?? execOutboundCls.draft}>{execOutboundLabels[order.status] ?? order.status}</Badge>
-                    </td>
-                    <td className="px-3 py-2.5 text-[var(--muted)]">{warehouseLabel(order.sourceWarehouseId)}</td>
-                    <td className="px-3 py-2.5 text-[var(--muted)]">{order.destinationCode ?? '—'}</td>
-                  </tr>
-                ))}
+                {outboundOrders.map(order => {
+                  const isShipped = ['shipped', 'completed'].includes(order.status);
+                  return (
+                    <tr key={order.id}>
+                      <td className="px-3 py-2.5 font-medium font-mono text-[12px]">{order.number}</td>
+                      <td className="px-3 py-2.5">
+                        <Badge cls={execOutboundCls[order.status] ?? execOutboundCls.draft}>{execOutboundLabels[order.status] ?? order.status}</Badge>
+                      </td>
+                      <td className="px-3 py-2.5 text-[var(--muted)]">{warehouseLabel(order.sourceWarehouseId)}</td>
+                      <td className="px-3 py-2.5 text-[var(--muted)]">{order.destinationCode ?? '—'}</td>
+                      <td className="px-3 py-2.5">
+                        {!isShipped ? (
+                          <button
+                            onClick={() => setDispatchOrderId(order.id)}
+                            className="h-6 rounded-md bg-[var(--primary)] px-2.5 text-[11px] font-semibold text-white hover:opacity-90"
+                          >
+                            标记发运
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-emerald-600 font-medium">
+                            {order.trackingNumber ? `✓ ${order.trackingNumber}` : '✓ 已发运'}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
@@ -1643,16 +1771,24 @@ function InboundOrderDetail({ order, snapshot }: { order: InboundOrder; snapshot
         <div className="overflow-x-auto">
           <table className="min-w-full text-[13px]">
             <thead className="border-b border-[var(--border)] text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--muted-foreground)]">
-              <tr>{['商品行 ID', '预计数量', '已收数量'].map(h => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr>
+              <tr>{['OMS SKU', '预计数量', '已收数量（估）'].map(h => <th key={h} className="px-3 py-2 text-left">{h}</th>)}</tr>
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]">
-              {order.lines.map(line => (
-                <tr key={line.lineId}>
-                  <td className="px-3 py-2.5 font-mono text-[12px]">{line.lineId}</td>
-                  <td className="px-3 py-2.5 tabular-nums">{line.quantity}</td>
-                  <td className="px-3 py-2.5 tabular-nums text-emerald-600">—</td>
-                </tr>
-              ))}
+              {order.lines.map(line => {
+                const detail = (order.standaloneLines ?? inboundPlan?.lines)?.find(l => l.id === line.lineId);
+                const pct = order.expectedQuantity > 0 ? order.receivedQuantity / order.expectedQuantity : 0;
+                const receivedQty = Math.round(line.quantity * pct);
+                return (
+                  <tr key={line.lineId}>
+                    <td className="px-3 py-2.5">
+                      <div className="font-medium">{detail?.sku ?? line.lineId}</div>
+                      {detail?.msku && <div className="text-[11px] text-[var(--muted)]">MSKU: {detail.msku}</div>}
+                    </td>
+                    <td className="px-3 py-2.5 tabular-nums">{line.quantity}</td>
+                    <td className="px-3 py-2.5 tabular-nums text-emerald-600">{receivedQty > 0 ? receivedQty : '—'}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

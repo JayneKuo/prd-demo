@@ -1,2 +1,5 @@
-import { OmsAppointments } from '@/features/oms/appointments';
-export default function Page() { return <OmsAppointments />; }
+import { AppointmentWorkspace } from '@/features/oms/appointment-workspace';
+
+export default function AppointmentsPage() {
+  return <AppointmentWorkspace />;
+}

@@ -11,6 +11,8 @@ import {
   Hash,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { warehouses } from '@/lib/mock-data/warehouses';
+import { useOms } from '@/features/oms/provider';
 
 // ─── 样式常量 ────────────────────────────────────────────────────────────────
 
@@ -440,6 +442,8 @@ function ProductSearchModal({
 
 export default function NewInboundPage() {
   const router = useRouter();
+  const { executeReplenishment, snapshots } = useOms();
+  const [savedNumber, setSavedNumber] = useState('');
 
   // ── 头部核心字段 ──
   const [receiptType, setReceiptType] = useState('采购入库');
@@ -585,9 +589,28 @@ export default function NewInboundPage() {
 
   const handleConfirm = async () => {
     setSubmitting(true);
-    await new Promise(r => setTimeout(r, 1200));
-    setSubmitting(false);
-    setShowSuccess(true);
+    try {
+      if (source === '手动') {
+        const destination = warehouses.find(item => item.code === warehouse);
+        if (!destination || snapshots.length !== 1) throw new Error('请选择一个商家及有效收货仓');
+        const number = 'IN-' + crypto.randomUUID().slice(0, 8).toUpperCase();
+        await executeReplenishment(snapshots[0].merchantId, {
+          type: 'inbound_order_create_manual', number, destinationWarehouseId: destination.id,
+          plannedArrivalDate: eta ? eta.slice(0, 10) : undefined,
+          inboundReason: receiptType === '采购入库' ? 'purchase_receipt' : receiptType === '调拨入库' ? 'transfer' : receiptType === '退货入库' ? 'return' : 'manual',
+          lines: items.map(item => ({ id: item._key, sku: item.sku, omsVariantId: '', quantity: item.qty, unit: item.uom, cartonQuantity: item.cartonQty, lotNo: item.lotNo })),
+        });
+        setSavedNumber(number);
+      } else {
+        await new Promise(r => setTimeout(r, 1200));
+      }
+      setShowSuccess(true);
+    } catch (error) {
+      setValidationErrors([error instanceof Error ? error.message : '入库单保存失败']);
+      setShowValidation(true);
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   // ─── badge helpers ────────────────────────────────────────────────────────
@@ -648,6 +671,7 @@ export default function NewInboundPage() {
                   <option>US-West-SEA</option>
                   <option>SG-Central</option>
                   <option>UK-London</option>
+                  <option>UNIS-LAX</option>
                 </select>
               </div>
               <div>
@@ -1436,19 +1460,23 @@ export default function NewInboundPage() {
             </div>
             <h3 className="mb-1.5 text-[16px] font-bold text-[var(--foreground)]">入库单提交成功</h3>
             <p className="mb-6 text-[13px] text-[var(--muted)]">
-              {autoPush ? '已自动推送至 WMS，正在跳转...' : '待手动推送至 WMS，正在跳转...'}
+              {savedNumber ? savedNumber + ' 已保存，可在入库计划中选择此单。' : autoPush ? '已自动推送至 WMS，正在跳转...' : '待手动推送至 WMS，正在跳转...'}
             </p>
             <div className="flex gap-2 justify-center">
               <button
                 type="button"
-                onClick={() => { setShowSuccess(false); router.push('/dashboard/inbound'); }}
+                onClick={() => { setShowSuccess(false); router.push(savedNumber ? '/dashboard/inbound-orders' : '/dashboard/inbound'); }}
                 className="h-9 rounded-lg border border-[var(--border)] px-4 text-[13px] font-medium text-[var(--foreground)] hover:bg-[var(--surface-hover)] transition"
               >
                 返回列表
               </button>
               <button
                 type="button"
-                onClick={() => { setShowSuccess(false); router.push('/dashboard/inbound'); }}
+                onClick={() => {
+                   setShowSuccess(false);
+                   const order = snapshots.flatMap(snapshot => snapshot.inboundOrders ?? []).find(item => item.number === savedNumber);
+                   router.push(order ? '/dashboard/inbound-orders/' + encodeURIComponent(order.id) : '/dashboard/inbound');
+                 }}
                 className="h-9 rounded-lg bg-[var(--primary)] px-4 text-[13px] font-semibold text-white hover:opacity-90 transition"
               >
                 查看详情

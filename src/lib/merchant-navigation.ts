@@ -49,6 +49,7 @@ export const merchantNavigationGroups: NavGroup[] = [
       { title: { 'zh-CN': '入库计划', 'en-US': 'Inbound Plans' }, href: '/dashboard/inbound-plans', capabilities: ['inventory:read'], icon: 'clipboard-list' },
       { title: { 'zh-CN': '入库单', 'en-US': 'Inbound' }, href: '/dashboard/inbound', capabilities: ['inventory:read'], icon: 'package-plus' },
       { title: { 'zh-CN': '出库单', 'en-US': 'Outbound' }, href: '/dashboard/outbound', capabilities: ['inventory:read'], icon: 'package-minus' },
+      { title: { 'zh-CN': '预约管理', 'en-US': 'Appointments' }, href: '/dashboard/appointments', capabilities: ['inventory:read'], icon: 'clipboard-check' },
       { title: { 'zh-CN': '库存', 'en-US': 'Inventory' }, href: '/dashboard/inventory', capabilities: ['inventory:read'], icon: 'boxes' },
       { title: { 'zh-CN': '仓库/库位', 'en-US': 'Locations' }, href: '/dashboard/warehouses', capabilities: ['inventory:read'], icon: 'map-pin' },
       { title: { 'zh-CN': '调拨', 'en-US': 'Transfers' }, href: '/dashboard/transfers', capabilities: ['inventory:write'], icon: 'arrow-left-right' },

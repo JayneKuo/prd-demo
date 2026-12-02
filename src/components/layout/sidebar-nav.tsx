@@ -343,7 +343,7 @@ export function SidebarNav() {
 
           // Check if any item in this group is active
           const hasActiveChild = items.some(
-            (item) => pathname === item.href || (item.href !== '/dashboard/overview' && pathname.startsWith(item.href))
+            (item) => pathname === item.href || (item.href !== '/dashboard/overview' && pathname.startsWith(item.href + '/'))
           );
 
           // Collapsed mode: show only group icon
@@ -409,7 +409,7 @@ export function SidebarNav() {
                 >
                   <div className="ml-[15px] border-l border-[var(--border-subtle)] pl-2.5 pt-0.5 pb-1">
                     {items.map((item) => {
-                      const active = pathname === item.href || (item.href !== '/dashboard/overview' && pathname.startsWith(item.href));
+                      const active = pathname === item.href || (item.href !== '/dashboard/overview' && pathname.startsWith(item.href + '/'));
                       const ItemIcon = getIcon(item.icon);
 
                       return (

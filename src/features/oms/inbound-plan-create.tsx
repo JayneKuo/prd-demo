@@ -1,4 +1,4 @@
-﻿'use client';
+'use client';
 
 import Link from 'next/link';
 import { useEffect, useMemo, useState } from 'react';
@@ -6,14 +6,17 @@ import { useRouter } from 'next/navigation';
 import { useSearchParams } from 'next/navigation';
 import { ArrowLeft, CheckCircle2, Plus, Search, Trash2, X, ChevronDown } from 'lucide-react';
 import { useOms } from './provider';
+import type { OmsSnapshot } from './types';
+import { planSourceDocuments, sourceAvailable, sourceDocumentConflict, sourceMatchesInboundReason, type SourceDocument } from './inbound-plan-sources';
 import {
-  inboundReasonLabels,
-  type InboundPlan, type InboundReason,
+  inboundReasonLabels, inboundPlanTypes,
+  type InboundPlan, type InboundPlanOrigin, type InboundReason,
   type ReplenishmentDestinationType, type ReplenishmentLine,
   type ReplenishmentSourceType,
 } from './replenishment';
 import { useShellState } from '@/components/providers/shell-state-provider';
 import { warehouses } from '@/lib/mock-data/warehouses';
+import { merchants } from '@/lib/tenant-context';
 import { cn } from '@/lib/utils';
 
 // ─── 样式 ─────────────────────────────────────────────────────────────────────
@@ -348,12 +351,149 @@ function ProductPicker({ open, selectedSkus, destType, onClose, onConfirm }: {
 
 // ─── 主表单 ───────────────────────────────────────────────────────────────────
 
+function sourceOutboundOrders(snapshot: OmsSnapshot | undefined, source: SourceDocument | undefined) {
+  if (!source || !snapshot) return [];
+  if (source.document.type === 'inbound_order') {
+    return snapshot.outboundOrdersV2?.filter(order => order.inboundOrderId === source.document.id ||
+      order.dispatchBatches?.some(batch => batch.inboundOrderId === source.document.id)) ?? [];
+  }
+  if (source.document.type !== 'transfer_order') return [];
+  const transfer = snapshot.transferOrders?.find(order => order.id === source.document.id);
+  if (!transfer) return [];
+  const plans = snapshot.outboundPlans?.filter(plan => source.parentPlan?.outboundPlanIds.includes(plan.id));
+  const ids = transfer.outboundOrderId ? [transfer.outboundOrderId] : plans?.flatMap(plan => plan.outboundOrderIds);
+  return snapshot.outboundOrdersV2?.filter(order => ids?.includes(order.id)) ?? [];
+}
+
+function sourceInboundNumbers(snapshot: OmsSnapshot | undefined, outbounds: ReturnType<typeof sourceOutboundOrders>) {
+  const ids = new Set(outbounds.flatMap(order => [order.inboundOrderId, ...(order.dispatchBatches ?? []).map(batch => batch.inboundOrderId)]));
+  return snapshot?.inboundOrders?.filter(order => ids.has(order.id)).map(order => order.number).join('、');
+}
+
+type SourcePickerRow = {
+  outboundNumber?: string;
+  inboundNumber?: string;
+  upstreamTransferNumber?: string;
+  primaryNumber?: string;
+  source: SourceDocument;
+  label: string;
+  shipFrom: string;
+  shipFromWarehouse?: string;
+  shipTo: string;
+  shipToWarehouse?: string;
+  available: { id: string; sku: string; quantity: number }[];
+};
+
+function SourceDocumentPicker({ rows, selected, onClose, onConfirm }: {
+  rows: SourcePickerRow[];
+  selected: SourceDocument[];
+  onClose: () => void;
+  onConfirm: (documents: SourceDocument[]) => void;
+}) {
+  const [query, setQuery] = useState('');
+  const [checked, setChecked] = useState<string[]>([]);
+  const shipFromLabel = (row: SourcePickerRow) => [row.shipFromWarehouse, row.shipFrom].filter(Boolean).join(' · ');
+  const [shipFromFilter, setShipFromFilter] = useState(() => {
+    const linked = rows.find(row => row.source.document.id === selected[0]?.document.id);
+    const hasOtherCompatibleOrigins = linked && rows.some(row => shipFromLabel(row) !== shipFromLabel(linked) &&
+      row.source.document.type === 'transfer_order' && !sourceDocumentConflict(linked.source, row.source));
+    return linked && !hasOtherCompatibleOrigins ? shipFromLabel(linked) : '';
+  });
+  const shipFromOptions = [...new Set(rows.map(shipFromLabel))];
+  const term = query.trim().toLowerCase();
+  const visibleRows = rows.filter(row =>
+    (!shipFromFilter || shipFromLabel(row) === shipFromFilter) &&
+    [row.primaryNumber, row.source.document.number, row.outboundNumber, row.inboundNumber, row.upstreamTransferNumber, row.shipFromWarehouse, row.shipFrom, row.shipToWarehouse, row.shipTo, ...row.available.map(line => line.sku)].join(' ').toLowerCase().includes(term));
+  const pending = rows.filter(row => checked.includes(row.source.document.id)).map(row => row.source);
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" onMouseDown={event => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <div role="dialog" aria-modal="true" aria-labelledby="source-picker-title"
+        onKeyDown={event => { if (event.key === 'Escape') onClose(); }}
+        className="flex max-h-[85vh] w-full max-w-[1120px] flex-col overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-2xl">
+        <div className="flex items-center justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
+          <h2 id="source-picker-title" className="text-base font-semibold">选择来源单据</h2>
+          <button type="button" aria-label="关闭选单" onClick={onClose}><X className="size-4" /></button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 px-5 py-3">
+          <Search className="size-4 shrink-0 text-[var(--muted)]" />
+          <input autoFocus value={query} onChange={event => setQuery(event.target.value)} aria-label="搜索来源单据"
+            placeholder="搜索单号、城市、地址或 SKU" className={cn(input, 'max-w-md')} />
+          <select className={cn(input, 'max-w-md')} aria-label="发货地筛选" value={shipFromFilter}
+            onChange={event => setShipFromFilter(event.target.value)}>
+            <option value="">全部发货地</option>
+            {shipFromOptions.map(option => <option key={option} value={option}>{option}</option>)}
+          </select>
+        </div>
+        <div className="min-h-0 overflow-auto border-y border-[var(--border-subtle)]">
+          <table className="w-full min-w-[880px] text-left text-[13px]">
+            <thead className="sticky top-0 bg-[var(--surface-subtle)] text-xs text-[var(--muted)]">
+              <tr>{['选择', '单据', '发货地', '收货地', '预计发货 / 到仓', '可安排数量'].map(column => <th key={column} scope="col" className="px-4 py-3 font-medium">{column}</th>)}</tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]">
+              {visibleRows.map(row => {
+                const id = row.source.document.id;
+                const displayNumber = row.primaryNumber ?? row.source.document.number;
+                const added = selected.some(item => item.document.id === id);
+                const active = checked.includes(id);
+                const conflict = !added && !active ? [...selected, ...pending]
+                  .map(item => sourceDocumentConflict(item, row.source)).find(Boolean) : undefined;
+                const quantity = row.available.reduce((sum, line) => sum + line.quantity, 0);
+                return <tr key={id} className={cn((added || active) && 'bg-[var(--primary-soft)]')}>
+                  <td className="px-4 py-3 align-top">
+                    <input type="checkbox" aria-label={'选择 ' + displayNumber} checked={added || active}
+                      disabled={added || quantity === 0 || !!conflict}
+                      onChange={event => setChecked(ids => event.target.checked ? [...ids, id] : ids.filter(value => value !== id))} />
+                  </td>
+                  <td className="px-4 py-3 align-top">
+                    <div className="whitespace-nowrap font-medium">{displayNumber}</div>
+                    <div className="mt-0.5 text-xs text-[var(--muted)]">{row.label}{added ? ' · 已关联' : ''}</div>
+                    {row.outboundNumber && <div className="mt-0.5 text-xs text-[var(--muted)]">原出库单 · {row.outboundNumber}</div>}
+                    {row.inboundNumber && <div className="mt-0.5 text-xs font-medium">已建入库单 · {row.inboundNumber}</div>}
+                    {!row.primaryNumber && row.upstreamTransferNumber && <div className="mt-0.5 text-xs text-[var(--muted)]">来源调拨单 · {row.upstreamTransferNumber}</div>}
+                    {conflict && <div className="mt-1 max-w-52 text-xs text-[var(--danger)]">{conflict}</div>}
+                  </td>
+                  <td className="max-w-56 px-4 py-3 align-top">
+                    {row.shipFromWarehouse && <div className="mb-0.5 font-medium">{row.shipFromWarehouse}</div>}
+                    <div className={cn(row.shipFromWarehouse && 'text-xs text-[var(--muted)]')}>{row.shipFrom}</div>
+                  </td>
+                  <td className="max-w-56 px-4 py-3 align-top">
+                    {row.shipToWarehouse && <div className="mb-0.5 font-medium">{row.shipToWarehouse}</div>}
+                    <div className={cn(row.shipToWarehouse && 'text-xs text-[var(--muted)]')}>{row.shipTo}</div>
+                  </td>
+                  <td className="whitespace-nowrap px-4 py-3 align-top tabular-nums">
+                    <div>{row.source.plannedShipDate ?? '—'}</div>
+                    <div className="mt-0.5 text-[var(--muted)]">{row.source.plannedArrivalDate ?? '—'}</div>
+                  </td>
+                  <td className="px-4 py-3 align-top tabular-nums">
+                    <div className="font-medium">{quantity} 件</div>
+                    {row.available.map(line => <div key={line.id} className="whitespace-nowrap text-xs text-[var(--muted)]">{line.sku} · {line.quantity} 件</div>)}
+                  </td>
+                </tr>;
+              })}
+              {!visibleRows.length && <tr><td colSpan={6} className="px-4 py-10 text-center text-[var(--muted)]">没有符合条件的单据</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <div className="flex items-center justify-between gap-4 px-5 py-4">
+          <span className="text-xs text-[var(--muted)]">本次选中 {pending.length} 张</span>
+          <div className="flex gap-2">
+            <button type="button" onClick={onClose} className="h-9 rounded-lg border border-[var(--border)] px-4 text-sm">取消</button>
+            <button type="button" disabled={!pending.length} onClick={() => onConfirm(pending)} className="h-9 rounded-lg bg-[var(--primary)] px-4 text-sm font-medium text-white disabled:opacity-40">确认关联</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function InboundPlanCreate() {
   const { merchantScope } = useShellState();
   const { executeReplenishment, snapshots } = useOms();
-  const merchantId = merchantScope === 'all' ? snapshots[0]?.merchantId : merchantScope;
-  const searchParams = useSearchParams();
-  const skusParam = searchParams.get('skus');
+
+  const skusParam = useSearchParams().get('skus');
   const router = useRouter();
 
   // 目标/来源仓库选项
@@ -362,25 +502,40 @@ export function InboundPlanCreate() {
   const allSourceOptions: SourceOption[] = useMemo(() => [...sourceWarehouses, ...externalSources], [sourceWarehouses]);
 
   // 表单状态
-  const [number, setNumber] = useState(() => {
+  const [number] = useState(() => {
     const d = new Date().toISOString().slice(0, 10).replaceAll('-', '');
     const suffix = Math.random().toString(36).slice(2, 5).toUpperCase();
     return `IP-${d}-${suffix}`;
   });
-  const [inboundReason, setInboundReason] = useState<InboundReason>('purchase_receipt');
-  const [sourceDocType, setSourceDocType] = useState<'purchase_order' | 'transfer_order' | 'replenishment' | 'return_order' | 'manual'>('purchase_order');
-  const [sourceDocNumber, setSourceDocNumber] = useState('');
-  const [destWarehouseId, setDestWarehouseId] = useState('plt-amz-us');
-  const [sourceId, setSourceId] = useState('wh_lax');
-  const [arrival, setArrival] = useState('');
-  const [plannedShip, setPlannedShip] = useState('');
+  const [inboundReason, setInboundReason] = useState<InboundReason | ''>('');
+  const [selectedDocuments, setSelectedDocuments] = useState<SourceDocument[]>([]);
+  const [origin, setOrigin] = useState<InboundPlanOrigin>('standalone');
+  const [sourcePickerOpen, setSourcePickerOpen] = useState(false);
+  const [merchantChoice, setMerchantChoice] = useState('');
+  const merchantId = merchantScope === 'all'
+    ? merchantChoice || snapshots.find(item => item.purchaseOrders?.length || item.transferOrders?.length || item.inboundOrders?.length)?.merchantId || snapshots[0]?.merchantId
+    : merchantScope;
+  const [manualDraft, setManualDraft] = useState<{
+    lines: ReplenishmentLine[];
+    destinationId: string;
+    reason: InboundReason | '';
+    shipFrom: typeof customShipFrom;
+    editingShipFrom: boolean;
+    plannedShip?: string;
+    arrival?: string;
+  }>();
+  const [reference, setReference] = useState('');
+  const [destWarehouseId, setDestWarehouseId] = useState('');
+  const [sourceId, setSourceId] = useState('');
+  const [arrival, setArrival] = useState<string>();
+  const [plannedShip, setPlannedShip] = useState<string>();
   const [note, setNote] = useState('');
   // FBA 分仓方式
   const [shipmentMode, setShipmentMode] = useState<'box_first' | 'placement_first'>('box_first');
   // WFS 退货地址
   const [returnAddr, setReturnAddr] = useState({ name: '', address1: '', city: '', state: '', zip: '', country: 'US' });
   // 供应商/Retailer 自定义发货地址
-  const [customShipFrom, setCustomShipFrom] = useState({ name: '', phone: '', address1: '', city: '', country: 'CN' });
+  const [customShipFrom, setCustomShipFrom] = useState({ name: '', phone: '', address1: '', city: '', country: '' });
   const [editingShipFrom, setEditingShipFrom] = useState(false);
 
   // 商品明细
@@ -408,30 +563,154 @@ export function InboundPlanCreate() {
   const [bulkArrival, setBulkArrival] = useState('');
 
   const [error, setError] = useState('');
+  const [selectionNotice, setSelectionNotice] = useState('');
   const [success, setSuccess] = useState(false);
 
-  // 派生
-  const selectedDest = destOptions.find(d => d.id === destWarehouseId) ?? destOptions[0];
-  const destType = selectedDest.destinationType;
+  function destinationFor(doc: SourceDocument) {
+    const destinationKey = doc.destinationId?.replace('platform-amazon-fba-', 'plt-amz-')
+      .replace('platform-tiktok-', 'plt-tiktok-').replace('platform-walmart-', 'plt-walmart-');
+    return destOptions.find(item => item.id === destinationKey || item.name.startsWith(destinationKey + ' · ')) ??
+      destOptions.find(item => item.connectionId && item.connectionId === doc.parentPlan?.connectionId && item.site === doc.parentPlan?.site);
+  }
+
+  const firstDocument = selectedDocuments[0];
+  const linkedDestination = selectedDocuments.map(destinationFor).find(Boolean);
+  const selectedDest = linkedDestination ?? destOptions.find(item => item.id === destWarehouseId);
+  const destType = selectedDest?.destinationType ?? 'oms_warehouse';
   const isFba = destType === 'amazon_fba';
   const isWfs = destType === 'walmart_fc';
   const isFbt = destType === 'tiktok_fulfillment';
   const isPlatform = isFba || isWfs || isFbt;
 
-  const sourceOption = allSourceOptions.find(o => o.id === sourceId) ?? allSourceOptions[0];
-  const isExternalSource = ['supplier', 'retailer'].includes(sourceOption.type);
+  const linkedSource = selectedDocuments.find(item => item.shipFromId);
+  const linkedSourceId = linkedSource?.shipFromId;
+  const linkedWarehouseIds = !isPlatform && (inboundReason === 'transfer' || inboundReason === 'warehouse_relocation')
+    ? [...new Set(selectedDocuments.flatMap(doc => doc.shipFromId ? [doc.shipFromId] : []))] : [];
+  const multipleShipFrom = linkedWarehouseIds.length > 1;
+  const existingFixedInbound = !isPlatform && selectedDocuments.length > 0 && selectedDocuments.every(doc => doc.document.type === 'inbound_order');
+  const returnSource = firstDocument ? firstDocument.document.type === 'return' : inboundReason === 'return';
+  const warehouseOnly = firstDocument?.document.type === 'transfer_order' ||
+    (!firstDocument && (inboundReason === 'transfer' || inboundReason === 'warehouse_relocation'));
+  const supplierOnly = selectedDocuments.some(doc => doc.document.type === 'purchase_order') || (!firstDocument && inboundReason === 'purchase_receipt');
+  const availableSources = warehouseOnly ? sourceWarehouses :
+    supplierOnly ? externalSources.filter(item => item.type === 'supplier') : allSourceOptions;
+  const sourceOption = (linkedSourceId ? allSourceOptions : availableSources)
+    .find(item => item.id === (linkedSourceId ?? sourceId));
+  const requiresShipFromSelection = !existingFixedInbound && !returnSource && !linkedSourceId;
+  const isExternalSource = !existingFixedInbound && !warehouseOnly &&
+    (returnSource || supplierOnly || !!(linkedSourceId && !sourceOption) || sourceOption?.type === 'supplier' || sourceOption?.type === 'retailer');
+  const sourceName = returnSource ? '退货寄件方' : sourceOption?.name ?? linkedSourceId;
+  const masterAddress = !returnSource && sourceOption ?
+    { name: sourceOption.name, address1: sourceOption.address, city: sourceOption.city, country: sourceOption.country } : undefined;
+  const defaultAddress = warehouseOnly || !isExternalSource ? masterAddress :
+    (linkedSource?.parentPlan?.sourceAddress ?? masterAddress);
+  const sourceAddress = existingFixedInbound || multipleShipFrom ? undefined : isExternalSource && customShipFrom.address1.trim()
+    ? { ...customShipFrom, name: customShipFrom.name.trim() || defaultAddress?.name || sourceName || '' }
+    : defaultAddress;
 
-  // 来源单号建议（从快照中读取已有单据）
-  const sourceDocSuggestions = useMemo<SuggestionItem[]>(() => {
-    const items: SuggestionItem[] = [];
-    snapshots.forEach(s => {
-      (s.purchaseOrders ?? []).forEach(po => items.push({ value: po.number, label: po.number, sub: '采购单' }));
-      (s.transferOrders ?? []).forEach(to => items.push({ value: to.number, label: to.number, sub: '调拨单' }));
-    });
-    return items;
-  }, [snapshots]);
+  const snapshot = snapshots.find(s => s.merchantId === merchantId);
+  const sourceDocuments = origin === 'linked' && snapshot && inboundReason && selectedDest
+    ? planSourceDocuments(snapshot).filter(doc => sourceMatchesInboundReason(doc, inboundReason) && destinationFor(doc)?.id === selectedDest.id)
+    : [];
+  const sourceLabels = { purchase_order: '采购单', transfer_order: '调拨单', return: '售后退货单', inbound_order: '已有入库单', replenishment: '补货计划', manual: '手工单' };
+  const pickerRows: SourcePickerRow[] = sourcePickerOpen && snapshot ? sourceDocuments.map(source => {
+    const outbounds = sourceOutboundOrders(snapshot, source);
+    const shipFromId = source.shipFromId ?? outbounds[0]?.sourceWarehouseId;
+    const party = allSourceOptions.find(item => item.id === shipFromId);
+    const address = source.parentPlan?.sourceAddress;
+    const target = destinationFor(source);
+    const shipFromWarehouse = warehouses.find(item => item.id === shipFromId || item.code === shipFromId);
+    const targetWarehouse = warehouses.find(item => item.id === target?.warehouseId);
+    const upstreamTransferNumber = source.document.type === 'inbound_order' ? snapshot.transferOrders?.filter(transfer =>
+      outbounds.some(outbound => outbound.id === transfer.outboundOrderId)
+    ).map(transfer => transfer.number).join('、') : undefined;
+    const primaryNumber = inboundReason === 'purchase_receipt' ? source.purchaseOrderNumbers?.join('、')
+      : (inboundReason === 'transfer' || inboundReason === 'warehouse_relocation') ? upstreamTransferNumber : undefined;
+    return {
+      source,
+      label: primaryNumber ? (inboundReason === 'purchase_receipt' ? '采购单 · 沿用已有入库单' : '调拨单 · 沿用已有入库单') : source.document.type === 'inbound_order' && outbounds.length ? '已有入库单（沿用）' : sourceLabels[source.document.type],
+      primaryNumber,
+      outboundNumber: outbounds.map(order => order.number).join('、'),
+      inboundNumber: primaryNumber ? source.document.number : source.document.type === 'transfer_order' ? sourceInboundNumbers(snapshot, outbounds) : undefined,
+      upstreamTransferNumber,
+      shipFromWarehouse: shipFromWarehouse?.name,
+      shipToWarehouse: targetWarehouse?.name,
+      shipFrom: [address?.city ?? shipFromWarehouse?.city ?? party?.city, address?.address1 ?? shipFromWarehouse?.address ?? party?.address].filter(Boolean).join(' · ') ||
+        (source.document.type === 'return' ? '寄件地址待补充' : '发货地址未提供'),
+      shipTo: [targetWarehouse?.city, target?.address].filter(Boolean).join(' · ') || '收货地址未提供',
+      available: source.lines.map(line => ({ id: line.id, sku: line.sku, quantity: sourceAvailable(snapshot, source, line) })),
+    };
+  }) : [];
+  const sourceShipDates = [...new Set(selectedDocuments.flatMap(doc => doc.plannedShipDate ? [doc.plannedShipDate] : []))];
+  const sourceArrivalDates = [...new Set(selectedDocuments.flatMap(doc => doc.plannedArrivalDate ? [doc.plannedArrivalDate] : []))];
+  const effectiveShipDate = plannedShip ?? (sourceShipDates.length === 1 ? sourceShipDates[0] : '');
+  const effectiveArrivalDate = arrival ?? (sourceArrivalDates.length === 1 ? sourceArrivalDates[0] : '');
+
+  function addDocuments(documents: SourceDocument[]) {
+    if (!snapshot || !documents.length || documents.some(doc => !sourceDocuments.some(item => item.document.id === doc.document.id))) return;
+    setError('');
+    const combined = [...selectedDocuments];
+    for (const doc of documents) {
+      for (const selected of combined) {
+        const conflict = sourceDocumentConflict(selected, doc);
+        if (conflict) { setError(conflict); return; }
+      }
+      combined.push(doc);
+    }
+    const imported = documents.flatMap(doc => doc.lines.flatMap(line => {
+      const quantity = sourceAvailable(snapshot, doc, line);
+      if (!quantity) return [];
+      const catalogItem = products.find(item => item.sku === line.sku);
+      return [{
+        ...line, id: JSON.stringify([doc.document.type, doc.document.id, line.id]),
+        omsVariantId: line.omsVariantId || catalogItem?.variantId || '',
+        channelSku: line.channelSku || catalogItem?.channelSku,
+        quantity, source: { type: doc.document.type, documentId: doc.document.id, lineId: line.id },
+      }];
+    }));
+    if (!imported.length) { setError('该单据没有可安排的商品'); return; }
+    if (!selectedDocuments.length) {
+      setManualDraft({ lines, destinationId: destWarehouseId, reason: inboundReason, shipFrom: customShipFrom, editingShipFrom, plannedShip, arrival });
+      setPlannedShip(undefined);
+      setArrival(undefined);
+      const [doc] = documents;
+
+      setCustomShipFrom({ name: '', phone: '', address1: '', city: '', country: '' });
+      setEditingShipFrom(doc.document.type === 'return' || !!(doc.shipFromId && !allSourceOptions.some(item => item.id === doc.shipFromId)));
+    }
+    setSelectedDocuments(combined);
+    setSelectedRows(new Set());
+    setLines(previous => [...(selectedDocuments.length ? previous : []), ...imported]);
+    setSourcePickerOpen(false);
+  }
   const selectedSkus = new Set(lines.map(l => l.sku));
   const totalQty = lines.reduce((s, l) => s + l.quantity, 0);
+  function updateDocuments(remaining: SourceDocument[]) {
+    setSelectedDocuments(remaining);
+    setSelectedRows(new Set());
+    setError('');
+    if (remaining.length || !manualDraft) {
+      setLines(previous => previous.filter(line => line.source && remaining.some(item => item.document.id === line.source?.documentId)));
+      return;
+    }
+    setLines(manualDraft.lines);
+    setDestWarehouseId(manualDraft.destinationId);
+    setInboundReason(manualDraft.reason);
+    setCustomShipFrom(manualDraft.shipFrom);
+    setEditingShipFrom(manualDraft.editingShipFrom);
+    setPlannedShip(manualDraft.plannedShip);
+    setArrival(manualDraft.arrival);
+    setManualDraft(undefined);
+  }
+
+  function reconcileSources(matches: (document: SourceDocument) => boolean) {
+    const remaining = selectedDocuments.filter(matches);
+    const removed = selectedDocuments.filter(doc => !remaining.includes(doc));
+    if (removed.length) updateDocuments(remaining);
+    setSelectionNotice(removed.length ? '已移除与新条件不匹配的单据及明细：' + removed.map(doc => doc.document.number).join('、') : '');
+    setError('');
+    return remaining;
+  }
 
   // 改点2：提交成功后跳详情
   useEffect(() => {
@@ -463,29 +742,43 @@ export function InboundPlanCreate() {
   const submit = async (asDraft: boolean) => {
     setError('');
     if (!merchantId) return setError('请选择具体商户');
+    if (!inboundReason) return setError('请选择入库类型');
+    if (origin === 'linked' && !selectedDocuments.length) return setError('请关联至少一张来源单据');
+    if (!selectedDest) return setError('请选择收货目标');
+    if (requiresShipFromSelection && !sourceOption) return setError(warehouseOnly ? '请选择发货仓库' : supplierOnly ? '请选择供应商' : '请选择发货方');
+    if (warehouseOnly && !sourceOption) return setError('来源单据的发货仓不可用');
+    if (!existingFixedInbound && !multipleShipFrom && (!sourceAddress?.address1.trim() || !sourceAddress.country.trim())) return setError('请补齐发货地址和国家或地区');
     if (!lines.length) return setError('请至少添加一条商品明细');
+    if (sourceShipDates.length > 1 && !effectiveShipDate) return setError('来源单据的预计发货日期不同，请填写本次计划发货日期');
+    if (sourceArrivalDates.length > 1 && !effectiveArrivalDate) return setError('来源单据的预计到仓日期不同，请填写本次预计到仓日期');
+    if (effectiveShipDate && effectiveArrivalDate && effectiveArrivalDate < effectiveShipDate) return setError('预计到仓日期不能早于计划发货日期');
     if (lines.some(l => l.quantity < 1)) return setError('商品数量必须 ≥ 1');
     if (isPlatform && lines.some(l => !(l.channelSku ?? l.msku ?? l.fbtGoodsId)?.trim())) return setError(`平台目标必须先维护 ${isFba ? 'MSKU' : isWfs ? 'Seller SKU' : 'FBT Goods ID'}`);
     if (isWfs && lines.some(l => !l.gtin?.trim())) return setError('Walmart WFS 目标每行必须填写 GTIN');
     if (isWfs && (!returnAddr.address1.trim() || !returnAddr.city.trim())) return setError('Walmart WFS 目标必须填写退货地址');
 
-    const sourceAddress = { name: sourceOption.name, address1: sourceOption.address, city: sourceOption.city, country: sourceOption.country };
     const targetAddress = selectedDest.warehouseId
       ? { name: selectedDest.name, address1: selectedDest.address, city: '', country: selectedDest.country }
       : { name: selectedDest.name, address1: '', city: '', country: selectedDest.country, pendingExternalConfirmation: true };
 
     const plan: Omit<InboundPlan, keyof import('./types').Entity | 'status' | 'createdAt'> = {
-      number, inboundReason, sourceType: sourceOption.type,
-      sourceLabel: sourceOption.name, sourcePartyId: sourceOption.id,
-      sourceAddressId: sourceOption.id, sourceWarehouseId: sourceOption.id,
+      number, inboundReason, origin, sourceType: returnSource ? 'retailer' : sourceOption?.type ?? (isExternalSource ? 'supplier' : 'own_warehouse'),
+      sourceLabel: multipleShipFrom ? '多仓发货' : sourceAddress?.name || (existingFixedInbound ? '已有入库单' : sourceName),
+      sourcePartyId: multipleShipFrom ? undefined : linkedSourceId ?? (returnSource || existingFixedInbound ? undefined : sourceOption?.id),
+      sourceAddressId: multipleShipFrom || (isExternalSource && customShipFrom.address1.trim()) ? undefined : sourceOption?.id,
+      sourceWarehouseId: multipleShipFrom || isExternalSource || existingFixedInbound ? undefined : sourceOption?.id,
+      sourceWarehouseIds: multipleShipFrom ? linkedWarehouseIds : undefined,
       sourceAddress, destinationAddress: targetAddress,
       destinationType: destType, connectionId: selectedDest.connectionId, site: selectedDest.site,
       destinationWarehouseId: selectedDest.warehouseId,
-      sourceDoc: sourceDocNumber.trim() ? ({ type: sourceDocType === 'return_order' ? 'return' : sourceDocType === 'purchase_order' ? 'purchase_order' : sourceDocType === 'transfer_order' ? 'transfer_order' : sourceDocType === 'replenishment' ? 'replenishment' : 'manual', number: sourceDocNumber.trim() } as import('./replenishment').SourceDoc) : undefined,
+      sourceDoc: firstDocument?.document,
+      sourceDocuments: selectedDocuments.map(item => item.document),
+      sourceReference: reference.trim() || undefined,
+      note: note.trim() || undefined,
       returnAddress: isWfs ? { name: returnAddr.name, address1: returnAddr.address1, city: returnAddr.city, state: returnAddr.state, zip: returnAddr.zip, country: returnAddr.country } : undefined,
       shipmentMode: isFba ? shipmentMode : undefined,
-      plannedShipDate: plannedShip || undefined,
-      plannedArrivalDate: arrival || undefined,
+      plannedShipDate: effectiveShipDate || undefined,
+      plannedArrivalDate: effectiveArrivalDate || undefined,
       lines, allocationIds: [], inboundOrderIds: [], outboundPlanIds: [],
     };
 
@@ -499,48 +792,73 @@ export function InboundPlanCreate() {
 
   if (success) {
     return (
-      <main className="mx-auto max-w-[720px] pt-16">
+      <div className="mx-auto max-w-[720px] pt-8" role="status">
         <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-10 text-center shadow-[var(--shadow-soft)]">
           <CheckCircle2 className="mx-auto size-12 text-emerald-600" />
-          <h1 className="mt-4 text-xl font-semibold">入库计划已创建</h1>
+          <h2 className="mt-4 text-xl font-semibold">入库计划已创建</h2>
           <p className="mt-2 text-sm text-[var(--muted)]">正在跳转到计划详情…</p>
         </div>
-      </main>
+      </div>
     );
   }
 
   return (
-    <main className="mx-auto max-w-[1360px] space-y-5 pt-5 pb-12 lg:pt-6">
+    <main className="mx-auto max-w-[1360px] space-y-5 pb-12 pt-5 lg:pt-6">
       <Link href="/dashboard/inbound-plans" className="inline-flex items-center gap-1.5 text-[13px] font-medium text-[var(--muted)] hover:text-[var(--foreground)]">
         <ArrowLeft className="size-3.5" />返回入库计划
       </Link>
-
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
-        <div>
-          <h1 className="text-[22px] font-semibold tracking-tight">新建入库计划</h1>
-          <p className="mt-1 text-[13px] text-[var(--muted)]">先选择收货仓库，系统自动加载对应的申报字段。</p>
+      <header className="space-y-1.5">
+        <h1 className="text-[22px] font-semibold tracking-tight">新建入库计划</h1>
+        <div className="flex flex-wrap items-baseline gap-x-2 text-[13px]">
+          <span className="text-[var(--muted)]">入库计划编号</span>
+          <span className="font-medium tabular-nums">{number}</span>
         </div>
-        <div className="flex gap-2">
-          <button onClick={() => void submit(true)} className="h-8 rounded-lg border border-[var(--border)] px-3 text-[13px] font-medium hover:bg-[var(--surface-subtle)]">保存草稿</button>
-          <button onClick={() => void submit(false)} className="h-8 rounded-lg bg-[var(--primary)] px-4 text-[13px] font-semibold text-white hover:opacity-90">创建并提交</button>
-        </div>
-      </div>
-
+      </header>
       {error && <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-[13px] text-red-700">{error}</div>}
 
       <div className="space-y-5">
-        {/* ── 计划信息（收货仓库第一）── */}
-        <Section title="计划信息" hint="收货仓库决定所有必填字段。">
-          <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-            {/* 改点2：计划单号（可编辑）*/}
-            <Field label="入库计划编号" required>
-              <input className={input} value={number} onChange={e => setNumber(e.target.value)} placeholder="IP-20261118-001" />
+        <Section title="计划信息">
+          {selectionNotice && <p role="status" className="mb-3 rounded-lg bg-[var(--surface-subtle)] px-3 py-2 text-[13px] text-[var(--muted)]">{selectionNotice}</p>}
+          <div className="grid gap-x-4 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+            <Field label="入库类型" required>
+              <select className={input} value={inboundReason} onChange={event => {
+                const next = event.target.value as InboundReason | '';
+                const remaining = reconcileSources(doc => !!next && sourceMatchesInboundReason(doc, next));
+                setInboundReason(next);
+                if (!remaining.length) {
+                  setSourceId('');
+                  setCustomShipFrom({ name: '', phone: '', address1: '', city: '', country: '' });
+                  setEditingShipFrom(false);
+                }
+              }}>
+                  <option value="">选择入库类型</option>
+                  {inboundPlanTypes.map(value =>
+                    <option key={value} value={value}>{inboundReasonLabels[value]}</option>)}
+              </select>
             </Field>
+            <Field label="计划来源" required>
+              <select className={input} value={origin} onChange={event => {
+                const next = event.target.value as InboundPlanOrigin;
+                if (next === 'standalone' && selectedDocuments.length) updateDocuments([]);
+                setOrigin(next);
+                setError('');
+              }}>
+                <option value="standalone">无来源单据</option>
+                <option value="linked">关联已有单据</option>
+              </select>
+            </Field>
+            <Field label="外部参考号"><input className={input} value={reference} onChange={e => setReference(e.target.value)} /></Field>
+          </div>
 
-            {/* 1. 收货仓库（第一位）*/}
-            <Field label="收货仓库" required>
-              <select className={input} value={destWarehouseId} onChange={e => setDestWarehouseId(e.target.value)}>
-                <optgroup label="自有 WMS 仓库">
+          <div className="mt-4 grid gap-x-4 gap-y-3 sm:grid-cols-2">
+            <Field label="收货目标" required hint={selectedDest ? (isPlatform ? "实际收货仓由平台分配。" : selectedDest.address) : undefined}>
+              <select className={input} value={selectedDest?.id ?? ''} onChange={event => {
+                const next = event.target.value;
+                reconcileSources(doc => destinationFor(doc)?.id === next);
+                setDestWarehouseId(next);
+              }}>
+                <option value="">选择仓库或平台站点</option>
+                <optgroup label="仓库">
                   {destOptions.filter(d => d.destinationType === 'oms_warehouse').map(d => <option key={d.id} value={d.id}>{d.name}</option>)}
                 </optgroup>
                 <optgroup label="Amazon FBA">
@@ -554,174 +872,126 @@ export function InboundPlanCreate() {
                 </optgroup>
               </select>
             </Field>
-
-            {/* 2. 发货仓库 */}
-            <Field label="发货仓库" required>
-              <select className={input} value={sourceId} onChange={e => setSourceId(e.target.value)}>
-                <optgroup label="自有仓库">{sourceWarehouses.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}</optgroup>
-                <optgroup label="供应商">{externalSources.filter(s => s.type === 'supplier').map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</optgroup>
-                <optgroup label="Retailer">{externalSources.filter(s => s.type === 'retailer').map(s => <option key={s.id} value={s.id}>{s.name}</option>)}</optgroup>
-              </select>
-            </Field>
-
-            {/* 3. 入库类型 */}
-            <Field label="入库类型" required>
-              <select className={input} value={inboundReason} onChange={e => setInboundReason(e.target.value as InboundReason)}>
-                {Object.entries(inboundReasonLabels).map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-              </select>
-            </Field>
-
-            {/* 改点1：来源单号 — 类型选择 + 搜索支持自定义 */}
-            <div className="sm:col-span-2">
-              <label className="block text-[12px] font-medium text-[var(--muted)]">来源单号</label>
-              <div className="mt-1 flex gap-2">
-                <select
-                  className={cn(input, 'w-36 shrink-0')}
-                  value={sourceDocType}
-                  onChange={e => setSourceDocType(e.target.value as typeof sourceDocType)}
-                >
-                  <option value="purchase_order">采购单</option>
-                  <option value="transfer_order">调拨单</option>
-                  <option value="replenishment">补货计划</option>
-                  <option value="return_order">退货单</option>
-                  <option value="manual">手工单</option>
-                </select>
-                <div className="flex-1">
-                  <ComboInput
-                    value={sourceDocNumber}
-                    onChange={setSourceDocNumber}
-                    suggestions={sourceDocSuggestions}
-                    placeholder="搜索已有单号或手动输入"
-                  />
-                </div>
+            {(origin === 'standalone' || selectedDocuments.length > 0) && (
+              <div className="min-w-0">
+                <Field label={warehouseOnly ? '发货仓库' : supplierOnly ? '供应商' : '发货方'} required={requiresShipFromSelection} hint={!isExternalSource ? sourceAddress?.address1 : undefined}>
+                  {multipleShipFrom ? <ul className="space-y-1 py-1 text-[13px]">{linkedWarehouseIds.map(id => {
+                    const warehouse = warehouses.find(item => item.id === id);
+                    return <li key={id}>{warehouse?.name ?? id}<span className="block text-xs text-[var(--muted)]">{warehouse?.address}</span></li>;
+                  })}</ul> : existingFixedInbound ? <p className="py-2 text-[13px]">沿用原入库单</p> :
+                    !requiresShipFromSelection ? <p className="py-2 text-[13px] font-medium">{sourceName}</p> :
+                    <select className={input} value={sourceId} disabled={!inboundReason} onChange={event => {
+                      setSourceId(event.target.value);
+                      setCustomShipFrom({ name: '', phone: '', address1: '', city: '', country: '' });
+                      setEditingShipFrom(false);
+                    }}>
+                      <option value="">{warehouseOnly ? '选择发货仓库' : supplierOnly ? '选择供应商' : '选择仓库或发货方'}</option>
+                      {availableSources.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+                    </select>}
+                </Field>
+                {isExternalSource && (!requiresShipFromSelection || sourceOption) && (
+                  <div className="mt-2">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                      <span className="text-[12px] font-medium text-[var(--muted)]">实际发货地址</span>
+                      {defaultAddress && <button type="button" onClick={() => {
+                        if (!editingShipFrom && !customShipFrom.address1) {
+                          setCustomShipFrom({ name: defaultAddress.name, phone: '', address1: defaultAddress.address1, city: defaultAddress.city, country: defaultAddress.country });
+                        }
+                        setEditingShipFrom(value => !value);
+                      }} className="text-[12px] text-[var(--primary)] hover:underline">
+                        {editingShipFrom ? '收起' : '修改地址'}
+                      </button>}
+                    </div>
+                    {!editingShipFrom && defaultAddress ? (
+                      <div className="mt-1 break-words text-[12px] leading-relaxed text-[var(--muted)]">
+                        {sourceAddress?.address1} · {sourceAddress?.country}
+                      </div>
+                    ) : (
+                      <div className="mt-2 grid gap-2 rounded-lg border border-[var(--border)] p-3 sm:grid-cols-2">
+                        <Field label={returnSource ? "寄件人" : "发货方名称"}>
+                          <input className={input} value={customShipFrom.name} onChange={e => setCustomShipFrom(a => ({ ...a, name: e.target.value }))} placeholder={sourceName} />
+                        </Field>
+                        <Field label="联系电话">
+                          <input className={input} value={customShipFrom.phone} onChange={e => setCustomShipFrom(a => ({ ...a, phone: e.target.value }))} placeholder="+86 138..." />
+                        </Field>
+                        <Field label="街道地址" required>
+                          <input className={input} value={customShipFrom.address1} onChange={e => setCustomShipFrom(a => ({ ...a, address1: e.target.value }))} placeholder={defaultAddress?.address1} />
+                        </Field>
+                        <Field label="城市">
+                          <input className={input} value={customShipFrom.city} onChange={e => setCustomShipFrom(a => ({ ...a, city: e.target.value }))} placeholder={defaultAddress?.city} />
+                        </Field>
+                        <Field label="国家/地区">
+                          <select className={input} value={customShipFrom.country} onChange={e => setCustomShipFrom(a => ({ ...a, country: e.target.value }))}>
+                            <option value="">选择国家或地区</option>
+                            <option value="CN">中国 (CN)</option>
+                            <option value="US">美国 (US)</option>
+                            <option value="GB">英国 (GB)</option>
+                            <option value="JP">日本 (JP)</option>
+                          </select>
+                        </Field>
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-            </div>
-
-            {/* 5. 计划发货日期 */}
-            <Field label="计划发货日期">
-              <input type="date" className={input} value={plannedShip} onChange={e => setPlannedShip(e.target.value)} />
-            </Field>
-
-            {/* 6. 预计到仓日期 */}
-            <Field label="预计到仓日期" required={isWfs}>
-              <input type="date" className={input} value={arrival} onChange={e => setArrival(e.target.value)} />
-            </Field>
+            )}
           </div>
 
-          {/* 地址摘要 */}
-          <div className="mt-4 grid gap-3 md:grid-cols-2">
-            <div className="rounded-lg bg-[var(--surface-subtle)] px-3 py-2 text-[12px] text-[var(--muted)]">
-              发货地址：<span className="font-medium text-[var(--foreground)]">{sourceOption.address} · {sourceOption.country}</span>
-            </div>
-            <div className="rounded-lg bg-[var(--surface-subtle)] px-3 py-2 text-[12px] text-[var(--muted)]">
-              收货仓库：<span className="font-medium text-[var(--foreground)]">{selectedDest.address} · {selectedDest.country}</span>
-            </div>
-          </div>
-
-          {/* 改点4：供应商/Retailer 编辑发货地址 */}
-          {isExternalSource && (
-            <div className="mt-4">
-              <div className="flex items-center justify-between">
-                <span className="text-[12px] font-medium text-[var(--muted)]">发货方地址</span>
-                <button type="button" onClick={() => setEditingShipFrom(v => !v)} className="text-[12px] text-[var(--primary)] hover:underline">
-                  {editingShipFrom ? '收起' : '编辑发货地址'}
-                </button>
-              </div>
-              {!editingShipFrom ? (
-                <div className="mt-1 rounded-lg bg-[var(--surface-subtle)] px-3 py-2 text-[12px] text-[var(--muted)]">
-                  {customShipFrom.address1 ? `${customShipFrom.name} · ${customShipFrom.address1}, ${customShipFrom.city} · ${customShipFrom.country}` : sourceOption.address + ' · ' + sourceOption.country}
-                </div>
-              ) : (
-                <div className="mt-2 grid gap-3 rounded-xl border border-[var(--border)] p-4 sm:grid-cols-2 lg:grid-cols-4">
-                  <Field label="公司/供应商名称" required>
-                    <input className={input} value={customShipFrom.name} onChange={e => setCustomShipFrom(a => ({ ...a, name: e.target.value }))} placeholder={sourceOption.name} />
-                  </Field>
-                  <Field label="联系电话">
-                    <input className={input} value={customShipFrom.phone} onChange={e => setCustomShipFrom(a => ({ ...a, phone: e.target.value }))} placeholder="+86 138..." />
-                  </Field>
-                  <Field label="街道地址" required>
-                    <input className={input} value={customShipFrom.address1} onChange={e => setCustomShipFrom(a => ({ ...a, address1: e.target.value }))} placeholder={sourceOption.address} />
-                  </Field>
-                  <Field label="城市">
-                    <input className={input} value={customShipFrom.city} onChange={e => setCustomShipFrom(a => ({ ...a, city: e.target.value }))} placeholder={sourceOption.city} />
-                  </Field>
-                  <Field label="国家/地区">
-                    <select className={input} value={customShipFrom.country} onChange={e => setCustomShipFrom(a => ({ ...a, country: e.target.value }))}>
-                      <option value="CN">中国 (CN)</option>
-                      <option value="US">美国 (US)</option>
-                      <option value="UK">英国 (UK)</option>
-                      <option value="JP">日本 (JP)</option>
+          {(origin === 'linked' || isFba) && (
+          <div className="mt-4 grid gap-x-4 gap-y-3 sm:grid-cols-2 lg:grid-cols-3">
+              {origin === 'linked' && merchantScope === 'all' && snapshots.length > 1 && (
+                <div>
+                  <Field label="单据所属商家" required>
+                    <select className={input} value={merchantId ?? ''} onChange={event => {
+                      if (selectedDocuments.length) updateDocuments([]);
+                      setMerchantChoice(event.target.value);
+                    }}>
+                      {snapshots.map(item => <option key={item.merchantId} value={item.merchantId}>{merchants.find(merchant => merchant.id === item.merchantId)?.name ?? item.merchantId}</option>)}
                     </select>
                   </Field>
                 </div>
               )}
-            </div>
+            {origin === 'linked' && (
+              <div className="min-w-0">
+                <Field label="来源单据" required hint={selectedDest && inboundReason && !sourceDocuments.length ? '该收货目标下暂无匹配单据。' : undefined}>
+                  <button type="button" className={cn(input, 'text-left font-medium hover:bg-[var(--surface-subtle)] disabled:opacity-50')}
+                    disabled={!sourceDocuments.length} onClick={() => setSourcePickerOpen(true)}>
+                    {!inboundReason ? '请先选择入库类型' : !selectedDest ? '请先选择收货目标' : selectedDocuments.length ? '继续关联单据' : '选择单据'}
+                  </button>
+                </Field>
+                {selectedDocuments.length > 0 && (
+                  <div className="mt-2 flex flex-wrap gap-2">
+                    {selectedDocuments.map(({ document }) => (
+                      <button key={document.id} type="button" aria-label={'移除 ' + document.number}
+                        onClick={() => updateDocuments(selectedDocuments.filter(item => item.document.id !== document.id))}
+                        className="rounded border border-[var(--border)] px-2 py-1 text-xs">
+                        {document.number} ×
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {isFba && (
+              <Field label="FBA 分仓方式" required
+                hint={shipmentMode === 'box_first' ? '提交箱明细后获取分仓方案。' : '确认分仓货件后逐票装箱，适用于 LTL。'}>
+                <select className={input} value={shipmentMode} onChange={e => setShipmentMode(e.target.value as typeof shipmentMode)}>
+                  <option value="box_first">先装箱再分仓</option>
+                  <option value="placement_first">先分仓再装箱</option>
+                </select>
+              </Field>
+            )}
+          </div>
           )}
 
-          {/* FBA 分仓方式 + 信息提示 */}
-          {isFba && (
-            <div className="mt-4 space-y-3">
-              <div className="rounded-xl border border-[var(--border)] p-4">
-                <p className="mb-3 text-[13px] font-semibold">FBA 分仓方式</p>
-                <div className="grid grid-cols-2 gap-3">
-                  {([
-                    { value: 'box_first', label: '先装箱再分仓', desc: '提前预装箱，提交装箱信息后获取分仓结果，适合已确定装箱方案的情况' },
-                    { value: 'placement_first', label: '先分仓再装箱', desc: '先获取分仓方案，确认后再按每票货件装箱（通常用于 LTL）' },
-                  ] as const).map(opt => (
-                    <label key={opt.value} className={cn('cursor-pointer rounded-lg border-2 p-3 transition-all', shipmentMode === opt.value ? 'border-[var(--primary)] bg-[var(--primary-soft)]' : 'border-[var(--border)] hover:border-[var(--primary)]/40')}>
-                      <div className="flex items-center gap-2">
-                        <input type="radio" name="shipmentMode" value={opt.value} checked={shipmentMode === opt.value} onChange={() => setShipmentMode(opt.value)} className="shrink-0" />
-                        <span className="text-[13px] font-medium">{opt.label}</span>
-                      </div>
-                      <p className="mt-1 pl-5 text-[11px] text-[var(--muted)]">{opt.desc}</p>
-                    </label>
-                  ))}
-                </div>
-              </div>
-              {/* 流程说明 */}
-                <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-4">
-                <p className="mb-2.5 text-[12px] font-semibold text-[var(--foreground)]">
-                  {shipmentMode === 'box_first' ? '先装箱再分仓' : '先分仓再装箱（仅限 LTL）'} · 提交后的流程
-                </p>
-                <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                  {shipmentMode === 'box_first' ? (
-                    <>
-                      <span className="rounded bg-[var(--surface)] border border-[var(--border)] px-2 py-1">① 添加商品+预处理</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-[var(--surface)] border border-[var(--border)] px-2 py-1">② 申请入仓（创建计划）</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-amber-50 border border-amber-200 px-2 py-1 text-amber-700">③ Amazon自动生成包装组 → 按组装箱</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-blue-50 border border-blue-200 px-2 py-1 text-blue-700">④ 提交装箱 → Amazon返回分仓方案 → 选择</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-emerald-700">⑤ 配送·标签·发货后填追踪号</span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="rounded bg-[var(--surface)] border border-[var(--border)] px-2 py-1">① 添加商品+预处理</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-[var(--surface)] border border-[var(--border)] px-2 py-1">② 申请入仓（创建计划）</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-blue-50 border border-blue-200 px-2 py-1 text-blue-700">③ Amazon直接返回分仓方案 → 选择</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-amber-50 border border-amber-200 px-2 py-1 text-amber-700">④ 货件生成 → 按货件装箱</span>
-                      <span className="text-[var(--muted)]">→</span>
-                      <span className="rounded bg-emerald-50 border border-emerald-200 px-2 py-1 text-emerald-700">⑤ LTL配送·标签·发货后填追踪号</span>
-                    </>
-                  )}
-                </div>
-                <p className="mt-2.5 text-[11px] text-[var(--muted)]">
-                  {shipmentMode === 'box_first'
-                    ? '装箱信息在步骤 ③ 填写，分仓方案由 Amazon 在收到装箱数据后返回。支持 SPD 和 LTL。'
-                    : '先分仓再装箱仅适用整车/零担 LTL 模式，Amazon 按商品数量分仓（不按箱），确认货件后再逐票装箱。'}
-                </p>
-              </div>
-              <div className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-3 text-[12px] text-blue-800">
-                <strong>Amazon FBA US</strong> · 账号：{selectedDest.connectionId} · 站点：{selectedDest.site}
-                <br />创建后将调用 createInboundPlan，获取 Reference ID，之后按所选分仓方式继续操作。
-              </div>
-            </div>
-          )}
+          <div className="mt-4 grid gap-4 border-t border-[var(--border-subtle)] pt-4 sm:grid-cols-2">
+            <Field label="计划发货日期" hint={sourceShipDates.length > 1 ? "来源单据日期不同，请确认本次日期。" : undefined}>
+              <input type="date" className={input} value={effectiveShipDate} onChange={e => setPlannedShip(e.target.value)} />
+            </Field>
+            <Field label="预计到仓日期" required={isWfs} hint={sourceArrivalDates.length > 1 ? "来源单据日期不同，请确认本次日期。" : undefined}>
+              <input type="date" className={input} value={effectiveArrivalDate} onChange={e => setArrival(e.target.value)} />
+            </Field>
+          </div>
 
           {/* WFS 退货地址（必填）*/}
           {isWfs && (
@@ -747,25 +1017,18 @@ export function InboundPlanCreate() {
             </div>
           )}
 
-          {/* FBT 信息 */}
-          {isFbt && (
-            <div className="mt-4 rounded-lg border border-pink-200 bg-pink-50 px-4 py-3 text-[12px] text-pink-800">
-              <strong>TikTok FBT US</strong> · 账号：{selectedDest.connectionId}<br />
-              商品须已在 TikTok Seller Center 完成 FBT Goods 匹配。创建后按插件能力决定自动建单或引导人工建单并回填。
-            </div>
-          )}
         </Section>
 
         {/* ── 商品明细 ── */}
         <Section title="商品明细" hint={isFba ? 'FBA：MSKU、预处理/贴标责任方须在映射中维护（US站2026年后仅 Seller）' : isWfs ? 'WFS：GTIN 和每行到仓日期为必填' : isFbt ? 'FBT：须填写 FBT Goods ID，可从左侧商品搜索后选择对应商品' : ''}>
-          {/* 工具栏 */}
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <span className="text-[12px] text-[var(--muted)]">{lines.length} 行 · {totalQty} 件</span>
-            <button type="button" onClick={() => setPickerOpen(true)} className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--primary)] px-3 text-[12px] font-semibold text-white hover:opacity-90">
-              <Plus className="size-3.5" />添加商品
-            </button>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-[12px] text-[var(--muted)]">{lines.length ? lines.length + ' 行 · ' + totalQty + ' 件' : '尚未添加商品'}</span>
+            <div className="flex flex-wrap items-center gap-2">
+              {origin === "standalone" && <button type="button" onClick={() => setPickerOpen(true)} className="inline-flex h-8 items-center gap-1 rounded-lg bg-[var(--primary)] px-3 text-[12px] font-semibold text-white hover:opacity-90">
+                <Plus className="size-3.5" />添加商品
+              </button>}
+            </div>
           </div>
-
           {/* 批量操作（选中行时显示）*/}
           {selectedRows.size > 0 && (
             <div className="mb-3 rounded-lg border border-[var(--primary)] bg-[var(--primary-soft)] p-3">
@@ -899,7 +1162,7 @@ export function InboundPlanCreate() {
           )}
 
           {/* 商品表格（动态列）*/}
-          <div className="overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
+          {lines.length > 0 && <div className="mt-3 overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
             <table className="w-full text-left text-[12px]" style={{ minWidth: isFba ? 1300 : isWfs ? 1100 : 1000 }}>
               <thead className="bg-[var(--surface-subtle)] text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--muted-foreground)]">
                 <tr>
@@ -937,6 +1200,16 @@ export function InboundPlanCreate() {
                     <td className="px-3 py-2.5">
                       <div className="font-medium">{line.sku}</div>
                       <div className="text-[10px] text-[var(--muted)]">{products.find(p => p.sku === line.sku)?.name}</div>
+                      {line.source && <div className="text-[11px] text-[var(--muted)]">
+                        {(() => {
+                          const doc = selectedDocuments.find(item => item.document.id === line.source?.documentId);
+                          const warehouse = multipleShipFrom ? warehouses.find(item => item.id === doc?.shipFromId) : undefined;
+                          const outbounds = sourceOutboundOrders(snapshot, doc);
+                          const outboundNumber = outbounds.map(order => order.number).join('、');
+                          const inboundNumber = doc?.document.type === 'transfer_order' ? sourceInboundNumbers(snapshot, outbounds) : undefined;
+                          return [doc?.document.number, warehouse?.name, outboundNumber && '原出库单 ' + outboundNumber, inboundNumber && '已建入库单 ' + inboundNumber].filter(Boolean).join(' · ');
+                        })()}
+                      </div>}
                     </td>
                     {/* FBA: MSKU */}
                     {isFba && (
@@ -1036,8 +1309,7 @@ export function InboundPlanCreate() {
                 ))}
               </tbody>
             </table>
-            {lines.length === 0 && <div className="py-14 text-center text-[13px] text-[var(--muted)]">暂无商品，点击「添加商品」开始</div>}
-          </div>
+          </div>}
         </Section>
 
         {/* ── 备注 ── */}
@@ -1052,6 +1324,7 @@ export function InboundPlanCreate() {
         <button onClick={() => void submit(false)} className="h-9 rounded-lg bg-[var(--primary)] px-5 py-2 text-[13px] font-semibold text-white hover:opacity-90">创建并提交</button>
       </div>
 
+      {sourcePickerOpen && <SourceDocumentPicker rows={pickerRows} selected={selectedDocuments} onClose={() => setSourcePickerOpen(false)} onConfirm={addDocuments} />}
       <ProductPicker open={pickerOpen} selectedSkus={selectedSkus} destType={destType} onClose={() => setPickerOpen(false)} onConfirm={addProducts} />
       {mappingLineId && lines.find(l => l.id === mappingLineId) && (
         <MappingDialog

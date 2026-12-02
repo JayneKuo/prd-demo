@@ -149,7 +149,7 @@ export default function OutboundDetailPage({ params }: { params: Promise<{ id: s
           <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
             <div className="min-w-0 flex-1">
               <div className="flex flex-wrap items-center gap-3">
-                <h1 className="inline-flex items-center text-[20px] font-semibold tracking-tight text-[var(--foreground)]">{row.outboundNo}<CopyButton text={row.outboundNo} /></h1>
+                <h1 className="inline-flex items-center text-[20px] font-semibold tracking-tight text-[var(--foreground)]">{row.outboundNo}<CopyButton text={row.outboundNo} /></h1><Link className="ml-3 text-sm font-medium text-[var(--primary)] hover:underline" href={'/dashboard/appointments/new?' + new URLSearchParams({ kind: 'pickup', document: row.outboundNo, site: row.warehouse }).toString()}>预约取货</Link>
                 <StatusBadge status={row.status} />
                 <StatusBadge status={row.wmsStatus} />
                 {row.exception && (

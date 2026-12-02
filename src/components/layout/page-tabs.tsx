@@ -23,6 +23,8 @@ const ROUTE_LABELS: Record<string, string> = {
   '/dashboard/inventory/list': '库存列表',
   '/dashboard/inventory/aging': '库龄分析',
   '/dashboard/inventory/replenish': '补货计划',
+  '/dashboard/appointments': '预约管理',
+  '/dashboard/appointments/new': '新建预约',
   '/dashboard/inbound': '入库管理',
   '/dashboard/inbound/list': '入库单列表',
   '/dashboard/inbound/create': '创建入库单',

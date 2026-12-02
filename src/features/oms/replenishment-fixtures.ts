@@ -1,4 +1,4 @@
-﻿import type { OmsSnapshot } from './types';
+import type { OmsSnapshot } from './types';
 import type {
   InboundPlan, InboundOrder, OutboundOrder, OutboundPlan,
   PackingBox, PlatformAllocation, PurchaseOrder, ReplenishmentLine,
@@ -17,7 +17,8 @@ function mkLine(
 // ─── 主入口 ───────────────────────────────────────────────────────────────────
 
 export function ensureReplenishmentDemo(snapshot: OmsSnapshot): OmsSnapshot {
-  if (snapshot.merchantId !== 'merchant_us_amazon' || snapshot.migratedSources.includes('replenishment-demo-v7')) return snapshot;
+  if (snapshot.merchantId !== 'merchant_us_amazon') return snapshot;
+  if (snapshot.migratedSources.includes('replenishment-demo-v7')) return ensureLinkedTransferDemo(snapshot);
   const s = structuredClone(snapshot);
   const e = { tenantId: s.tenantId, companyId: s.companyId, merchantId: s.merchantId, revision: 1 };
   const now = '2026-11-17T00:00:00Z';
@@ -434,5 +435,114 @@ export function ensureReplenishmentDemo(snapshot: OmsSnapshot): OmsSnapshot {
   s.outboundOrdersV2 = outboundOrds;
   s.replenishmentPluginTasks = pluginTasks;
   s.migratedSources = [...s.migratedSources.filter(x => !['replenishment-demo-v2','replenishment-demo-v3','replenishment-demo-v4','replenishment-demo-v5','replenishment-demo-v6'].includes(x)), 'replenishment-demo-v7'];
-  return s;
+  return ensureLinkedTransferDemo(s);
+}
+
+function ensureLinkedTransferDemo(snapshot: OmsSnapshot): OmsSnapshot {
+  const scope = { tenantId: snapshot.tenantId, companyId: snapshot.companyId, merchantId: snapshot.merchantId, revision: 1 };
+  const amazon = 'platform-amazon-fba-us';
+  const unis = 'wh_unis_lax';
+  const sampleLines = (id: string, quantities: number[]) => quantities.map((quantity, index) => {
+    const skus = [
+      ['WEP-BLK-001', 'var_001_1', 'NW-WEP-BLK-US'],
+      ['WEP-WHT-001', 'var_001_2', 'NW-WEP-WHT-US'],
+      ['TP-BLK-STD', 'var_002_1', 'NW-TP-BLK-STD'],
+    ] as const;
+    const [sku, variantId, channelSku] = skus[index];
+    return mkLine(id + ':L' + (index + 1), sku, variantId, quantity, channelSku, undefined, undefined, sku);
+  });
+
+  const transferExamples = [
+    { key: 'source-link', number: '100', destination: amazon, quantity: 100 },
+    { key: 'source-link-101', number: '101', destination: amazon, quantity: 45 },
+    { key: 'source-link-201', number: '201', destination: unis, quantity: 60 },
+    { key: 'source-link-202', number: '202', destination: unis, quantity: 35 },
+    { key: 'source-link-301', number: '301', destination: unis, quantity: 48, warehouse: 'wh_ewr' },
+    { key: 'source-link-103', number: '103', destination: amazon, quantity: 90, extraQuantities: [36, 18] },
+    { key: 'source-link-203', number: '203', destination: unis, quantity: 72, extraQuantities: [28, 16] },
+    { key: 'source-link-shipped', number: '206', destination: unis, quantity: 32, extraQuantities: [14, 9], shipped: true },
+  ].map(({ key, number, destination, quantity, warehouse = 'wh_lax', extraQuantities = [], shipped = false }) => {
+    const transferId = 'to:demo:' + key;
+    const outboundId = 'out:demo:' + key;
+    const outboundPlanId = 'op:demo:' + key;
+    const lines = sampleLines(transferId, [quantity, ...extraQuantities]);
+    const allocations = lines.map(item => ({ lineId: item.id, quantity: item.quantity }));
+    const transfer: TransferOrder = {
+      ...scope, id: transferId, number: 'TR-DEMO-' + number, replenishmentPlanId: 'rp:demo:' + key,
+      sourceWarehouseId: warehouse, destinationWarehouseId: destination, lines,
+      plannedShipDate: '2026-11-30', plannedArrivalDate: number === '202' ? '2026-12-04' : '2026-12-02', status: shipped ? 'shipped' : 'released', outboundOrderId: outboundId,
+    };
+    const plan: OutboundPlan = {
+      ...scope, id: outboundPlanId, number: 'OP-DEMO-' + number, inboundPlanId: '',
+      sourceType: 'transfer', sourceWarehouseId: warehouse, lines: allocations, status: shipped ? 'shipped' : 'planned', outboundOrderIds: [outboundId],
+    };
+    const order: OutboundOrder = {
+      ...scope, id: outboundId, number: 'OUT-DEMO-' + number, outboundPlanId,
+      sourceWarehouseId: warehouse, lines: allocations, status: shipped ? 'shipped' : 'planned', packageIds: [],
+      inboundOrderId: shipped ? 'in:demo:linked-206' : undefined,
+    };
+    return { transfer, plan, order };
+  });
+
+  const purchases: PurchaseOrder[] = [
+    { number: '101', destination: amazon, quantity: 80 },
+    { number: '102', destination: amazon, quantity: 45 },
+    { number: '201', destination: unis, quantity: 70 },
+    { number: '202', destination: unis, quantity: 50 },
+    { number: '103', destination: amazon, quantity: 96, extraQuantities: [40, 22] },
+    { number: '203', destination: unis, quantity: 80, extraQuantities: [45, 26] },
+    { number: '204', destination: unis, quantity: 30, extraQuantities: [34, 12] },
+    { number: '205', destination: unis, quantity: 55 },
+  ].map(({ number, destination, quantity, extraQuantities = [] }) => {
+    const id = 'po:demo:linked-' + number;
+    return {
+      ...scope, id, number: 'PO-DEMO-' + number, replenishmentPlanId: 'rp:demo:purchase-' + number,
+      supplierId: 'supplier-techparts', destinationWarehouseId: destination, lines: sampleLines(id, [quantity, ...extraQuantities]), status: number === '205' ? 'completed' : 'planned',
+      plannedShipDate: '2026-11-30', plannedArrivalDate: number === '202' ? '2026-12-04' : '2026-12-02',
+    };
+  });
+
+  const inboundExamples: { number: string; reason: NonNullable<InboundOrder['inboundReason']>; quantity: number; extraQuantities?: number[] }[] = [
+    { number: '201', reason: 'manual', quantity: 24 },
+    { number: '202', reason: 'manual', quantity: 36 },
+    { number: '203', reason: 'purchase_receipt', quantity: 55 },
+    { number: '204', reason: 'return', quantity: 12 },
+    { number: '205', reason: 'manual', quantity: 40, extraQuantities: [15, 8] },
+    { number: '206', reason: 'transfer', quantity: 32, extraQuantities: [14, 9] },
+  ];
+  const inbounds: InboundOrder[] = inboundExamples.map(({ number, reason, quantity, extraQuantities = [] }) => {
+    const id = 'in:demo:linked-' + number;
+    const standaloneLines = sampleLines(id, [quantity, ...extraQuantities]);
+    return {
+      ...scope, id, number: 'IN-DEMO-' + number, destinationCode: unis, inboundReason: reason,
+      purchaseOrderId: number === '203' ? 'po:demo:linked-205' : undefined,
+      plannedArrivalDate: '2026-12-02', standaloneLines, lines: standaloneLines.map(item => ({ lineId: item.id, quantity: item.quantity })), status: number === '206' ? 'shipped' : 'planned',
+      expectedQuantity: standaloneLines.reduce((total, item) => total + item.quantity, 0), receivedQuantity: 0, damagedQuantity: 0, shortQuantity: 0,
+    };
+  });
+
+  function appendMissing<T extends { id: string; plannedShipDate?: string; plannedArrivalDate?: string; purchaseOrderId?: string }>(current: T[] | undefined, examples: T[]): T[] {
+    const additions = examples.filter(example => !current?.some(item => item.id === example.id));
+    let updated = false;
+    const existing = current?.map(item => {
+      const example = examples.find(example => item.id === example.id);
+      const plannedShipDate = item.plannedShipDate ?? example?.plannedShipDate;
+      const plannedArrivalDate = item.plannedArrivalDate ?? example?.plannedArrivalDate;
+      const purchaseOrderId = item.purchaseOrderId ?? example?.purchaseOrderId;
+      if (plannedShipDate === item.plannedShipDate && plannedArrivalDate === item.plannedArrivalDate && purchaseOrderId === item.purchaseOrderId) return item;
+      updated = true;
+      return { ...item, plannedShipDate, plannedArrivalDate, purchaseOrderId };
+    }) ?? [];
+    return updated || additions.length ? [...existing, ...additions] : current ?? [];
+  }
+  const transferOrders = appendMissing(snapshot.transferOrders, transferExamples.map(item => item.transfer));
+  const outboundPlans = appendMissing(snapshot.outboundPlans, transferExamples.map(item => item.plan));
+  const outboundOrdersV2 = appendMissing(snapshot.outboundOrdersV2, transferExamples.map(item => item.order));
+  const purchaseOrders = appendMissing(snapshot.purchaseOrders, purchases);
+  const inboundOrders = appendMissing(snapshot.inboundOrders, inbounds);
+  if (transferOrders === snapshot.transferOrders && outboundPlans === snapshot.outboundPlans &&
+    outboundOrdersV2 === snapshot.outboundOrdersV2 && purchaseOrders === snapshot.purchaseOrders && inboundOrders === snapshot.inboundOrders) {
+    return snapshot;
+  }
+  return { ...snapshot, transferOrders, outboundPlans, outboundOrdersV2, purchaseOrders, inboundOrders };
 }
