@@ -103,7 +103,7 @@ export function sourceMatchesInboundReason(doc: SourceDocument, reason: InboundR
   const normalize = (value: InboundReason) => value === 'warehouse_relocation' ? 'transfer' : value === 'manual' ? 'regular_receipt' : value;
   if (originalReason && originalReason !== 'platform_stocking') return normalize(reason) === normalize(originalReason);
   if (original?.sourceType === 'transfer') return normalize(reason) === 'transfer';
-  if (original?.sourceType === 'purchase' || original?.sourceType === 'supplier') return reason === 'purchase_receipt';
+  if (original?.sourceType === 'purchase' || original?.sourceType === 'supplier') return false;
   return normalize(reason) === 'regular_receipt';
 }
 

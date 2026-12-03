@@ -43,12 +43,43 @@ type Draft = {
   slot: string;
 };
 
-type Appointment = Draft & { id: string; status: Status };
+type Appointment = Draft & { id: string; status: Status }
+
+// ─── 本地快照数据类型 ─────────────────────────────────────────────────────────
+interface InboundPlanDoc {
+  id: string;
+  number?: string;
+  status: string;
+  destinationId?: string;
+  lines?: { requestedQty?: number; plannedQty?: number; quantity?: number }[];
+  plannedArrivalDate?: string;
+  arrivalDate?: string;
+}
+interface OutboundOrderDoc {
+  id: string;
+  number?: string;
+  status: string;
+  lines?: { quantity?: number; requestedQty?: number }[];
+  scheduledDate?: string;
+  plannedDate?: string;
+}
+interface FbaShipmentDoc {
+  id: string | number;
+  status?: string;
+  deliveryWindow?: { start?: string };
+  destination?: string;
+}
+interface SnapshotExt {
+  inboundPlansV2?: InboundPlanDoc[];
+  outboundOrdersV2?: OutboundOrderDoc[];
+  inboundShipments?: FbaShipmentDoc[];
+};
 
 const empty: Draft = {
   kind: '送货', scenario: '自营仓',
   site: '', warehouseId: undefined, siteMode: 'list',
   documents: '', reference: '', contact: '', phone: '', plate: '', date: '', slot: '',
+  carrier: '', vehicleType: '',
 };
 const slots = ['08:00–09:00', '09:00–10:00', '10:00–11:00', '13:00–14:00', '14:00–15:00', '15:00–16:00'];
 const storageKey = 'oms-demo-appointments';
@@ -240,34 +271,34 @@ function DocPicker({ open: isOpen, scenario, kind, warehouseId, currentDocs, max
   const docs = useMemo<DocItem[]>(() => {
     if (scenario === '自营仓') {
       if (kind === '送货') {
-        return snapshots.flatMap(s => ((s as any).inboundPlansV2 ?? [])
-          .filter((p: any) => !['completed', 'cancelled'].includes(p.status))
-          .filter((p: any) => !warehouseId || !p.destinationId || p.destinationId === warehouseId)
-          .map((p: any) => ({
+        return snapshots.flatMap(s => ((s as SnapshotExt).inboundPlansV2 ?? [])
+          .filter((p: InboundPlanDoc) => !['completed', 'cancelled'].includes(p.status))
+          .filter((p: InboundPlanDoc) => !warehouseId || !p.destinationId || p.destinationId === warehouseId)
+          .map((p: InboundPlanDoc) => ({
             id: p.id, number: p.number ?? p.id, docType: '入库计划',
             status: inboundStatusLabel[p.status] ?? p.status,
             skuCount: p.lines?.length,
-            totalQty: p.lines?.reduce((s: number, l: any) => s + (l.requestedQty ?? l.plannedQty ?? 0), 0),
+            totalQty: p.lines?.reduce((s: number, l) => s + (l.requestedQty ?? l.plannedQty ?? 0), 0),
             date: p.plannedArrivalDate ?? p.arrivalDate,
           }))
         );
       }
-      return snapshots.flatMap(s => ((s as any).outboundOrdersV2 ?? [])
-        .filter((o: any) => !['completed', 'cancelled'].includes(o.status))
-        .map((o: any) => ({
+      return snapshots.flatMap(s => ((s as SnapshotExt).outboundOrdersV2 ?? [])
+        .filter((o: OutboundOrderDoc) => !['completed', 'cancelled'].includes(o.status))
+        .map((o: OutboundOrderDoc) => ({
           id: o.id, number: o.number ?? o.id, docType: '出库单',
           status: inboundStatusLabel[o.status] ?? o.status,
           skuCount: o.lines?.length,
-          totalQty: o.lines?.reduce((s: number, l: any) => s + (l.quantity ?? l.requestedQty ?? 0), 0),
+          totalQty: o.lines?.reduce((s: number, l) => s + (l.quantity ?? l.requestedQty ?? 0), 0),
           date: o.scheduledDate ?? o.plannedDate,
         }))
       );
     }
     if (scenario === '亚马逊 FBA') {
-      return snapshots.flatMap(s => ((s as any).inboundShipments ?? [])
-        .map((sh: any) => ({
-          id: sh.id,
-          number: typeof sh.id === 'string' ? sh.id.split(':').slice(-2).join('-') : sh.id,
+      return snapshots.flatMap(s => ((s as SnapshotExt).inboundShipments ?? [])
+        .map((sh: FbaShipmentDoc) => ({
+          id: String(sh.id),
+          number: typeof sh.id === 'string' ? sh.id.split(':').slice(-2).join('-') : String(sh.id),
           docType: 'FBA Shipment', status: sh.status ?? '进行中',
           date: sh.deliveryWindow?.start, warehouse: sh.destination,
         }))
